@@ -28,7 +28,7 @@
 ║    [7] Saffir-Simpson Hurricane Wind Scale (NHC/NOAA)                       ║
 ║                                                                             ║
 ║  Author: Y. Fernández-Fernández — UPEC / Universidad de La Habana          ║
-║  Version: 2.0 — February 2026                                              ║
+║  Version: 2.1 — February 2026  (+ Regional P(ω|R,τ) conditioning)    ║
 ╚═══════════════════════════════════════════════════════════════════════════════╝
 """
 
@@ -410,6 +410,27 @@ REGION_LON_BOUNDARIES = {
     CubaRegion.ORIENTE:   (-77.0, -74.0),   # Las Tunas → Punta de Maisí
 }
 
+# Population-weighted centroids per region (from CUBA_PROVINCES)
+# Used as reference points for geographic conditioning P(ω|R,τ)
+REGION_CENTROIDS = {
+    CubaRegion.OCCIDENTE: (22.84, -82.88),  # weighted by PdR,Art,Hab,May,IdJ
+    CubaRegion.CENTRO:    (22.08, -79.75),  # weighted by Mat,VC,Cfgos,SS,CdA,Cam
+    CubaRegion.ORIENTE:   (20.48, -76.18),  # weighted by LT,Hol,Gra,SCu,Gtmo
+}
+
+# NHC official track forecast errors (2019–2023 five-year average)
+# Source: NHC Forecast Verification Report, Table 1
+# Values in km (converted from nautical miles: 1 nm ≈ 1.852 km)
+# σ_cone(τ) represents 1-sigma of the cross-track forecast error
+# at each horizon, used to model geographic convergence.
+NHC_CONE_SIGMA_KM = {
+    72: 340.0,   # ~185 nm — large cone covers all Cuba
+    48: 205.0,   # ~110 nm — cone narrows to ~2 regions
+    36: 150.0,   # ~80 nm  — cone covers ~1.5 regions
+    24: 100.0,   # ~55 nm  — cone mostly within target region
+    12:  55.0,   # ~30 nm  — cone concentrated on impact zone
+}
+
 
 def classify_region(lon: float) -> CubaRegion:
     """Classify a longitude into Cuba's geographic region."""
@@ -459,6 +480,12 @@ CUBA_LOCALITIES = [
     ("Batabanó",             22.72, -82.29, "Mayabeque"),
     ("Güines",               22.84, -82.03, "Mayabeque"),
     ("Nueva Gerona",         21.88, -82.80, "Isla de la Juventud"),
+    # Occidente continental — interior y costa sur (añadidas v2.3)
+    ("Artemisa",             22.82, -82.76, "Artemisa"),
+    ("San Antonio de los Baños", 22.89, -82.50, "Artemisa"),
+    ("Güira de Melena",      22.80, -82.51, "Artemisa"),
+    ("Quivicán",             22.81, -82.36, "Mayabeque"),
+    ("San José de las Lajas",22.97, -82.16, "Mayabeque"),
     # CENTRO
     ("Varadero",             23.15, -81.25, "Matanzas"),
     ("Matanzas",             23.05, -81.58, "Matanzas"),
@@ -498,10 +525,19 @@ def nearest_locality(lat: float, lon: float) -> Tuple[str, str, float]:
     """
     Find nearest Cuban locality to given coordinates.
 
+    Isla de la Juventud (Nueva Gerona) is excluded when the query latitude
+    is above 22.1°N — at that height the coordinate is on Cuba's main island
+    or in the Golfo de Batabanó, not on the island itself, so preferring a
+    main-island locality gives a physically meaningful impact label.
+
     Returns: (locality_name, province, distance_km)
     """
+    ISLA_JUVENTUD_LAT_CUTOFF = 22.1   # Isla de la Juventud north limit ≈ 22.1°N
     best_name, best_prov, best_dist = "Cuba", "", float("inf")
     for name, lloc_lat, lloc_lon, prov in CUBA_LOCALITIES:
+        # Skip island localities when the impact point is clearly on the main island
+        if prov == "Isla de la Juventud" and lat > ISLA_JUVENTUD_LAT_CUTOFF:
+            continue
         d = haversine_km(lat, lon, lloc_lat, lloc_lon)
         if d < best_dist:
             best_dist = d
@@ -1368,6 +1404,73 @@ class MLEngine:
             return prior_probs.copy()
         return posterior / total
 
+    @staticmethod
+    def regional_conditional_likelihood(
+        cluster_centroids_geo: np.ndarray,
+        cluster_centroids_hpos: np.ndarray,
+        target_region: "CubaRegion",
+        hurricane_pos: Tuple[float, float],
+        horizon_hours: int,
+        region_specified: bool = True,
+    ) -> np.ndarray:
+        """
+        Geographic likelihood L_geo(ω_s | R, τ) with trajectory-coherent Factor 2.
+
+        Factor 1 — Cluster–Region affinity  (unchanged):
+            L₁(s,R) = exp( −d(centroid_s, centroid_R)² / (2·σ_cone²(τ)) )
+            Clusters near region R get higher weight.
+
+        Factor 2 — Trajectory affinity  (NEW: per-cluster, not scalar):
+            L₂(s,τ) = exp( −d(cluster_hpos_s, storm_pos_τ)² / (2·σ_traj²(τ)) )
+            Cluster c gets high weight only if its analogs were in positions
+            similar to the storm's current position (at T-τ).
+            This prevents "IAN heading WNW at 72h → Oriente=92%" because
+            Oriente analog storms were never near Jamaica at T-72h.
+
+        When region_specified=False (auto mode), Factor 1 is suppressed and
+        the result is purely trajectory-based (Factor 2 only).
+
+        Parameters:
+            cluster_centroids_geo:   (k,2) — cluster impact lat/lon
+            cluster_centroids_hpos:  (k,2) — cluster T-τ lat/lon
+            target_region:    CubaRegion for conditioning (auto or explicit)
+            hurricane_pos:    (lat, lon) of storm at T-τ
+            horizon_hours:    forecast horizon
+            region_specified: True if user explicitly selected a region
+        """
+        k = len(cluster_centroids_geo)
+        sigma_km = NHC_CONE_SIGMA_KM.get(horizon_hours, 200.0)
+
+        # Factor 2: trajectory affinity (per cluster)
+        # σ_traj widens at longer horizons (more positional uncertainty at 72h)
+        sigma_traj_km = sigma_km * 1.2   # slightly broader than impact cone
+        traj_likelihood = np.zeros(k)
+        for c in range(k):
+            d_traj = haversine_km(
+                cluster_centroids_hpos[c, 0], cluster_centroids_hpos[c, 1],
+                hurricane_pos[0], hurricane_pos[1],
+            )
+            traj_likelihood[c] = np.exp(-d_traj**2 / (2.0 * sigma_traj_km**2))
+
+        if not region_specified:
+            # Auto mode: pure trajectory affinity
+            return traj_likelihood
+
+        # Factor 1: cluster-to-region impact affinity
+        region_centroid = REGION_CENTROIDS[target_region]
+        impact_likelihood = np.zeros(k)
+        for c in range(k):
+            d_cr = haversine_km(
+                cluster_centroids_geo[c, 0], cluster_centroids_geo[c, 1],
+                region_centroid[0], region_centroid[1],
+            )
+            impact_likelihood[c] = np.exp(-d_cr**2 / (2.0 * sigma_km**2))
+
+        # Combined: both factors must agree
+        # → only clusters that (a) impact near region R AND (b) were near
+        #   the storm's current position at T-τ receive high likelihood.
+        return impact_likelihood * traj_likelihood
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # §8  SCENARIO GENERATOR
@@ -1464,6 +1567,56 @@ class ScenarioGenerator:
         analogs.sort(key=lambda x: x[1], reverse=True)
         return analogs[:n_analogs]
 
+    def _interpolate_position_at_horizon(
+        self, impact: CubaImpact, horizon_hours: int
+    ) -> Tuple[float, float]:
+        """
+        Interpolate hurricane position at T_impact − τ hours.
+
+        Uses the track's 6-hourly HURDAT2 points. Linear interpolation
+        between the two bracketing points when the exact time is not
+        available (track points are every 6 h).
+
+        Parameters:
+            impact: CubaImpact with track data
+            horizon_hours: hours before closest approach (72, 48, 36, 24, 12)
+
+        Returns:
+            (lat, lon) of the hurricane center at the requested horizon.
+            Falls back to first/last available point if the track does not
+            extend that far back.
+        """
+        t_impact = impact.closest_point.datetime_utc
+        t_target = t_impact - timedelta(hours=horizon_hours)
+
+        points = impact.track.points
+        if not points:
+            return impact.closest_point.lat, impact.closest_point.lon
+
+        # If target time is before the first track point
+        if t_target <= points[0].datetime_utc:
+            return points[0].lat, points[0].lon
+
+        # If target time is after last point (shouldn't happen for τ>0)
+        if t_target >= points[-1].datetime_utc:
+            return impact.closest_point.lat, impact.closest_point.lon
+
+        # Find bracketing points and linearly interpolate
+        for i in range(len(points) - 1):
+            t0 = points[i].datetime_utc
+            t1 = points[i + 1].datetime_utc
+            if t0 <= t_target <= t1:
+                dt_total = (t1 - t0).total_seconds()
+                if dt_total < 1.0:
+                    return points[i].lat, points[i].lon
+                frac = (t_target - t0).total_seconds() / dt_total
+                lat = points[i].lat + frac * (points[i + 1].lat - points[i].lat)
+                lon = points[i].lon + frac * (points[i + 1].lon - points[i].lon)
+                return lat, lon
+
+        # Fallback
+        return impact.closest_point.lat, impact.closest_point.lon
+
     def generate_scenarios(
         self,
         hurricane_name: str,
@@ -1501,13 +1654,116 @@ class ScenarioGenerator:
         if target_impact is None:
             raise ValueError(f"Hurricane '{hurricane_name}' not found.")
 
+        # Track whether region was explicitly specified (vs auto-detected)
+        region_specified = target_region is not None
+
         if target_region is None:
             target_region = target_impact.region
 
+        # ─── PHYSICAL REACHABILITY GATE ────────────────────────────────────────
+        # Before doing any analog search, verify the requested region is
+        # physically reachable by the hurricane at horizon τ. This emulates
+        # how an operational forecaster reads the NHC cone of uncertainty:
+        # a region whose centroid lies far outside the cone at τ hours is
+        # *not* in the forecast envelope and its impact probability is
+        # effectively zero — independent of what historical analogs exist.
+        #
+        # Reachability criterion — NHC cone of uncertainty:
+        #
+        #     d(storm(τ), R) ≤ k_σ · σ_cone(τ) + halfwidth_R
+        #
+        # where:
+        #   • d(storm(τ), R) = great-circle distance from the storm's
+        #     position at T_impact − τ to the centroid of region R.
+        #   • k_σ = 3 — encloses ≈ 99.7 % of cross-track forecast error
+        #     (NHC cone is defined at 67 %, k_σ = 1; we use 3σ for the
+        #     impact envelope, matching watch/warning practice).
+        #   • σ_cone(τ) — NHC five-year-average cross-track error at τ
+        #     (Atlantic basin; see NHC_CONE_SIGMA_KM constants).
+        #   • halfwidth_R = 200 km — half the longitude span of a Cuban
+        #     region (regions average ~3.5° lon ≈ 380 km wide), so a
+        #     storm hitting the western edge of R still counts as in R.
+        #
+        # We deliberately do NOT add a kinematic envelope (v_max · τ):
+        # the NHC cone already integrates historical track curvature, so
+        # adding "can-physically-travel-there" would re-admit storms whose
+        # heading clearly excludes R (e.g. IAN heading WNW being declared
+        # able to hit Oriente because 40 km/h · 24 h = 960 km > 743 km).
+        # Operationally, only the cone matters: outside the cone, P ≈ 0.
+        if region_specified:
+            h_lat_gate, h_lon_gate = self._interpolate_position_at_horizon(
+                target_impact, horizon_hours)
+            r_lat, r_lon = REGION_CENTROIDS[target_region]
+            d_to_region_km = haversine_km(h_lat_gate, h_lon_gate, r_lat, r_lon)
+
+            sigma_km = NHC_CONE_SIGMA_KM.get(horizon_hours, 200.0)
+            cone_envelope_km = 3.0 * sigma_km + 200.0   # 3σ + region halfwidth
+
+            if d_to_region_km > cone_envelope_km:
+                # Region outside the forecast cone at τ — return empty set.
+                # Downstream consumers (UI, regional_probability_table,
+                # PI^S export) treat this as P(impact | R, τ) = 0.
+                return ScenarioSet(
+                    hurricane_name=hurricane_name,
+                    hurricane_year=target_impact.track.year,
+                    target_region=target_region,
+                    horizon_hours=horizon_hours,
+                    scenarios=[],                       # ← empty: ΣP = 0
+                    clustering_method="UNREACHABLE",
+                    n_analogs_used=0,
+                    silhouette_score=0.0,
+                    bic=None,
+                    generation_timestamp=datetime.now().isoformat(),
+                )
+        # ───────────────────────────────────────────────────────────────────────
+
         # 2. Find analogs
-        analogs = self.find_analogs(hurricane_name, n_analogs=min(self.n_storms - 1, 18))
+        #
+        #    When the user explicitly selects a region R (region_specified=True),
+        #    the request is *disjoint*: scenarios must be confined to R.
+        #    We therefore filter analogs at retrieval — analogs from other regions
+        #    cannot contribute to clusters that will be labelled as region R.
+        #
+        #    When region is auto (None → target_impact.region), we keep the
+        #    legacy behavior: all analogs are eligible and geographic conditioning
+        #    (Factor 1 + Factor 2 in regional_conditional_likelihood) shapes
+        #    the posterior softly.
+        if region_specified:
+            analogs = self.find_analogs(
+                hurricane_name,
+                n_analogs=min(self.n_storms - 1, 18),
+                region_filter=target_region,
+            )
+            # Fallback hierarchy if region-filtered pool is too small for clustering:
+            #   (a) extend to adjacent regions (Occidente↔Centro, Centro↔Oriente)
+            #   (b) if still insufficient, fall back to single-scenario based on target
+            if len(analogs) < 3:
+                adjacent = {
+                    CubaRegion.OCCIDENTE: [CubaRegion.CENTRO],
+                    CubaRegion.CENTRO:    [CubaRegion.OCCIDENTE, CubaRegion.ORIENTE],
+                    CubaRegion.ORIENTE:   [CubaRegion.CENTRO],
+                }.get(target_region, [])
+                extra = []
+                for adj in adjacent:
+                    extra.extend(self.find_analogs(
+                        hurricane_name,
+                        n_analogs=min(self.n_storms - 1, 12),
+                        region_filter=adj,
+                    ))
+                # Deduplicate by storm name preserving similarity ranking
+                seen = {a[0].track.name for a in analogs}
+                for a in extra:
+                    if a[0].track.name not in seen:
+                        analogs.append(a)
+                        seen.add(a[0].track.name)
+                analogs.sort(key=lambda x: x[1], reverse=True)
+                analogs = analogs[:min(self.n_storms - 1, 18)]
+        else:
+            analogs = self.find_analogs(
+                hurricane_name, n_analogs=min(self.n_storms - 1, 18))
+
         if not analogs:
-            # Fallback: use all impacts
+            # Last-resort fallback: use all impacts
             analogs = [(imp, 0.5) for imp in self.impacts if imp.track.name != hurricane_name]
 
         # Build analog feature matrix
@@ -1542,12 +1798,100 @@ class ScenarioGenerator:
             cluster_priors /= cluster_priors.sum()
 
         # 4. Bayesian temporal updating
-        target_features = target_impact.feature_vector
+        #    Use the horizon-interpolated position of the target storm:
+        #    at T-72h the storm is far away (e.g. near Santiago), at T-12h
+        #    it is near its landfall zone.  Updating f7/f8 in target_features
+        #    encodes WHERE the storm currently IS, so the Bayesian engine
+        #    naturally boosts clusters whose analogs were in similar positions
+        #    at the same forecast distance — implementing the physical logic
+        #    "at 72h near Santiago → Oriente probability higher".
+        h_lat, h_lon = self._interpolate_position_at_horizon(
+            target_impact, horizon_hours)
+        target_features = target_impact.feature_vector.copy()
+        target_features[7] = ((h_lat - 19.8) / 3.5) * 2.0   # lat ×2 weight
+        target_features[8] = ((h_lon + 85.0) / 10.9) * 2.0  # lon ×2 weight
+
         posterior_probs = MLEngine.bayesian_update_probabilities(
             cluster_priors, horizon_hours, means, target_features
         )
 
+
+        # 4b. Geographic conditioning — ALWAYS applied.
+        #
+        #     Two-factor model:
+        #       Factor 1 (impact affinity):   cluster impact centroid vs region centroid
+        #       Factor 2 (trajectory affinity): cluster T-τ centroid vs storm's T-τ position
+        #
+        #     Factor 2 is now PER CLUSTER (not a scalar), so clusters whose analogs
+        #     were NOT in a similar position to the storm at T-τ get suppressed.
+        #     This ensures: "if IAN is heading WNW at 72h, selecting Oriente gives
+        #     low Oriente probability because Oriente analogs were never in that position."
+        #
+        #     When region_specified=False (auto), the regional conditioning reduces to
+        #     pure trajectory affinity (Factor 1 uses the auto-detected region).
+
+        # Compute cluster T-τ centroids (analogs' positions τ hours before their own impact)
+        cluster_hpos = np.zeros((k, 2))
+        for c in range(k):
+            mask_c = labels == c
+            c_hpos_list = [
+                self._interpolate_position_at_horizon(analogs[i][0], horizon_hours)
+                for i in range(len(analogs)) if mask_c[i]
+            ]
+            if c_hpos_list:
+                cluster_hpos[c, 0] = float(np.mean([p[0] for p in c_hpos_list]))
+                cluster_hpos[c, 1] = float(np.mean([p[1] for p in c_hpos_list]))
+
+        cluster_geo = np.zeros((k, 2))
+        for c in range(k):
+            mask_c = labels == c
+            c_imps = [analogs[i][0] for i in range(len(analogs)) if mask_c[i]]
+            if c_imps:
+                cluster_geo[c, 0] = np.mean([imp.closest_point.lat for imp in c_imps])
+                cluster_geo[c, 1] = np.mean([imp.closest_point.lon for imp in c_imps])
+
+        h_pos = (h_lat, h_lon)
+        geo_likelihood = MLEngine.regional_conditional_likelihood(
+            cluster_geo, cluster_hpos, target_region, h_pos, horizon_hours,
+            region_specified=region_specified)
+
+        # Soft mix: keep trajectory prior partially even under strong regional conditioning
+        # so that selecting a physically unreachable region still reflects the trajectory.
+        geo_total = geo_likelihood.sum()
+        if geo_total > 1e-300:
+            geo_norm = geo_likelihood / geo_total
+        else:
+            geo_norm = np.ones(k) / k
+
+        # Mix weight: how strongly to apply regional conditioning vs trajectory prior
+        # When the storm is far from the specified region, blend toward trajectory prior
+        if region_specified:
+            region_centroid = REGION_CENTROIDS[target_region]
+            d_to_region = haversine_km(h_lat, h_lon,
+                                       region_centroid[0], region_centroid[1])
+            sigma_km = NHC_CONE_SIGMA_KM.get(horizon_hours, 200.0)
+            # blend_w: 1.0 when storm is near region, 0 when far away
+            blend_w = float(np.exp(-d_to_region**2 / (2.0 * (1.5 * sigma_km)**2)))
+            posterior_probs = (blend_w * geo_norm
+                               + (1.0 - blend_w) * posterior_probs)
+        else:
+            posterior_probs = posterior_probs * geo_likelihood
+
+        geo_total2 = posterior_probs.sum()
+        if geo_total2 > 1e-300:
+            posterior_probs = posterior_probs / geo_total2
+        else:
+            posterior_probs = cluster_priors.copy()
+
         # 5. Map clusters → scenarios
+        #    Centroid coordinates: weighted by horizon-proximity within the cluster.
+        #    Analogs whose position at T-τ is closer to the TARGET's T-τ position
+        #    contribute more to the cluster centroid.  This makes the centroid
+        #    evolve with horizon: at 72h the centroid reflects the analog that was
+        #    geographically most similar to the current target position; at 12h it
+        #    converges to the actual impact area.
+        sigma_geo_sq = max(0.5, horizon_hours / 72.0 * 4.0)  # deg² — broader at 72h
+
         scenarios = []
         for c in range(k):
             mask = labels == c
@@ -1556,20 +1900,64 @@ class ScenarioGenerator:
             if not cluster_impacts:
                 continue
 
+            # Horizon-proximity weights: analogs whose T-τ position is closest
+            # to the target's T-τ position carry more weight in the centroid.
+            h_analog_pos = [
+                self._interpolate_position_at_horizon(imp, horizon_hours)
+                for imp in cluster_impacts
+            ]
+            raw_w = np.array([
+                math.exp(-((hl - h_lat) ** 2 + (hlo - h_lon) ** 2) / (2 * sigma_geo_sq))
+                for hl, hlo in h_analog_pos
+            ])
+            if raw_w.sum() < 1e-12:
+                raw_w = np.ones(len(cluster_impacts))
+            raw_w /= raw_w.sum()
+
             # Cluster statistics
-            cats = [imp.category_at_closest for imp in cluster_impacts]
-            winds = [imp.wind_at_closest for imp in cluster_impacts]
+            cats  = [imp.category_at_closest for imp in cluster_impacts]
+            winds = [imp.wind_at_closest      for imp in cluster_impacts]
             names_in_cluster = [imp.track.name for imp in cluster_impacts]
 
-            avg_cat = np.mean(cats)
-            avg_wind = np.mean(winds)
-            max_cat = max(cats)
+            avg_cat  = float(np.dot(raw_w, cats))
+            avg_wind = float(np.dot(raw_w, winds))
+            max_cat  = max(cats)
 
-            # Cluster centroid coordinates (average of impact points)
-            lats = [imp.closest_point.lat for imp in cluster_impacts]
-            lons = [imp.closest_point.lon for imp in cluster_impacts]
-            centroid_lat = float(np.mean(lats))
-            centroid_lon = float(np.mean(lons))
+            # Proximity-weighted impact centroid:
+            # analogs whose T-τ position matches the target get more weight,
+            # shifting the centroid toward the most likely impact corridor.
+            impact_lats = [imp.closest_point.lat for imp in cluster_impacts]
+            impact_lons = [imp.closest_point.lon for imp in cluster_impacts]
+            centroid_lat = float(np.dot(raw_w, impact_lats))
+            centroid_lon = float(np.dot(raw_w, impact_lons))
+
+            # Regional containment check (only when region was explicitly chosen).
+            # Reason: a request for region R is *disjoint* — the scenario's impact
+            # location must fall inside R's longitude band. If the cluster's
+            # weighted centroid escapes R (which can happen when the adjacent-region
+            # fallback admits storms from a neighbouring band), recompute the
+            # centroid using ONLY the cluster analogs whose own impact lies in R.
+            # If no analogs in the cluster lie in R, drop the cluster entirely
+            # (its mass is renormalised across surviving clusters downstream).
+            if region_specified:
+                lon_lo, lon_hi = REGION_LON_BOUNDARIES[target_region]
+                if not (lon_lo <= centroid_lon <= lon_hi):
+                    in_region_idx = [
+                        i for i, imp in enumerate(cluster_impacts)
+                        if lon_lo <= imp.closest_point.lon <= lon_hi
+                    ]
+                    if not in_region_idx:
+                        # No analog in this cluster impacts inside the requested
+                        # region — cluster is incompatible with R, drop it.
+                        continue
+                    sub_w = raw_w[in_region_idx]
+                    sub_w = sub_w / sub_w.sum() if sub_w.sum() > 1e-12 \
+                            else np.ones(len(in_region_idx)) / len(in_region_idx)
+                    sub_lats = [impact_lats[i] for i in in_region_idx]
+                    sub_lons = [impact_lons[i] for i in in_region_idx]
+                    centroid_lat = float(np.dot(sub_w, sub_lats))
+                    centroid_lon = float(np.dot(sub_w, sub_lons))
+
             loc_name, loc_prov, loc_dist = nearest_locality(centroid_lat, centroid_lon)
 
             # Demand factor: Eq. (9) from paper, calibrated against
@@ -1588,12 +1976,12 @@ class ScenarioGenerator:
             ALPHA_DIST = 0.10
             ALPHA_LAND = 0.12
 
-            avg_wind_norm = np.mean([imp.wind_at_closest / 185.0
-                                     for imp in cluster_impacts])
-            avg_dist_norm = np.mean([imp.closest_approach_km / 500.0
-                                     for imp in cluster_impacts])
-            landfall_rate = np.mean([1.0 if imp.landfall else 0.0
-                                     for imp in cluster_impacts])
+            avg_wind_norm = float(np.dot(raw_w, [imp.wind_at_closest / 185.0
+                                                  for imp in cluster_impacts]))
+            avg_dist_norm = float(np.dot(raw_w, [imp.closest_approach_km / 500.0
+                                                  for imp in cluster_impacts]))
+            landfall_rate  = float(np.dot(raw_w, [1.0 if imp.landfall else 0.0
+                                                   for imp in cluster_impacts]))
             demand_factor = (ALPHA_0
                              + ALPHA_CAT  * avg_cat
                              + ALPHA_WIND * avg_wind_norm
@@ -1646,14 +2034,98 @@ class ScenarioGenerator:
                         np.mean([imp.transit_hours
                                  for imp in cluster_impacts])), 1),
                     "horizon_noise": noise,
-                    "centroid_lats": [round(l, 2) for l in lats],
-                    "centroid_lons": [round(l, 2) for l in lons],
+                    "centroid_lats": [round(l, 2) for l in impact_lats],
+                    "centroid_lons": [round(l, 2) for l in impact_lons],
                     "nearest_locality_km": round(loc_dist, 1),
+                    "geo_conditioned": region_specified,
                 },
             ))
 
         # Sort by probability descending
         scenarios.sort(key=lambda s: s.probability, reverse=True)
+
+        # 5b. Final regional containment filter (only when region was explicit).
+        # Belt-and-suspenders: by this point clusters with out-of-region
+        # centroids have been dropped or re-centred, but if any residual scenario
+        # still escapes the region's longitude band we remove it and renormalise.
+        if region_specified:
+            lon_lo, lon_hi = REGION_LON_BOUNDARIES[target_region]
+            in_region = [s for s in scenarios if lon_lo <= s.impact_lon <= lon_hi]
+            if in_region:
+                if len(in_region) != len(scenarios):
+                    # Renormalise probability over surviving scenarios
+                    from dataclasses import replace as dc_replace
+                    sum_p = sum(s.probability for s in in_region)
+                    if sum_p > 1e-12:
+                        in_region = [
+                            dc_replace(s, probability=round(s.probability / sum_p, 8))
+                            for s in in_region
+                        ]
+                    else:
+                        u = round(1.0 / len(in_region), 8)
+                        in_region = [dc_replace(s, probability=u) for s in in_region]
+                scenarios = in_region
+            else:
+                # Every cluster escaped the region. Since we already passed
+                # the physical reachability gate at the start, this can
+                # happen only when no analogs in or adjacent to R produced
+                # in-region centroids (rare, e.g. all analogs cluster on
+                # the wrong side of the region's boundary). Return an
+                # empty set — never fabricate an in-region scenario,
+                # because that would misrepresent the forecast.
+                return ScenarioSet(
+                    hurricane_name=hurricane_name,
+                    hurricane_year=target_impact.track.year,
+                    target_region=target_region,
+                    horizon_hours=horizon_hours,
+                    scenarios=[],
+                    clustering_method=method.upper() + "_NO_INREGION",
+                    n_analogs_used=len(analogs),
+                    silhouette_score=silhouette,
+                    bic=bic_val,
+                    generation_timestamp=datetime.now().isoformat(),
+                )
+
+        # Guard: if regional conditioning pushed ALL probabilities to ~0
+        # (e.g. FLORA/Oriente queried for Occidente region), renormalise
+        # before downstream steps to prevent division-by-zero in merge/filter.
+        total_p = sum(s.probability for s in scenarios)
+        if total_p < 1e-12 and scenarios:
+            # Fall back to uniform distribution over the k clusters
+            from dataclasses import replace as dc_replace
+            unif = round(1.0 / len(scenarios), 8)
+            scenarios = [dc_replace(s, probability=unif) for s in scenarios]
+        elif total_p > 1e-12 and abs(total_p - 1.0) > 1e-9:
+            from dataclasses import replace as dc_replace
+            scenarios = [dc_replace(s, probability=round(s.probability / total_p, 8))
+                         for s in scenarios]
+
+        # 6. Geographic coherence filter
+        scenarios = self._filter_geographic_outliers(
+            scenarios, user_forced=(n_scenarios is not None)
+        )
+
+        # 6b. Geographic cluster merge
+        #     When k-auto over-clusters a tight region (e.g. BIC picks k=5
+        #     for IAN but two Occidente sub-clusters sit only ~120 km apart),
+        #     merge those sub-clusters into one.  Skipped when the user
+        #     forced a specific n_scenarios.
+        #
+        #     When region_specified=True we tighten the merge threshold
+        #     from 1.5° (≈165 km) to 0.75° (≈80 km): inside a single Cuban
+        #     region (~3.5° lon wide) the legacy threshold would collapse
+        #     almost any pair of sub-clusters, flattening the regional
+        #     entropy map H(R,τ). The narrower threshold preserves
+        #     operationally distinct sub-zones (e.g. Pinar del Río vs.
+        #     Cabo San Antonio inside Occidente).
+        if n_scenarios is None:
+            merge_sep = 0.75 if region_specified else 1.5
+            scenarios = self._merge_nearby_clusters(scenarios,
+                                                    min_sep_deg=merge_sep)
+
+        # 7. Renumber IDs sequentially (w1 = highest P, w2 = second, ...)
+        from dataclasses import replace as dc_replace
+        scenarios = [dc_replace(s, id=i + 1) for i, s in enumerate(scenarios)]
 
         return ScenarioSet(
             hurricane_name=hurricane_name,
@@ -1687,10 +2159,301 @@ class ScenarioGenerator:
             )
         return results
 
+    # ── Geographic coherence ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _filter_geographic_outliers(
+        scenarios: List["Scenario"],
+        p_max: float = 0.02,
+        dist_deg_threshold: float = 5.5,
+        user_forced: bool = False,
+    ) -> List["Scenario"]:
+        """
+        Redistribute probability mass from geographic outlier scenarios.
+
+        When user_forced=True (n_scenarios was explicitly set by the user),
+        the filter is bypassed entirely — the user asked for exactly N
+        scenarios and expects exactly N back.
+
+        A scenario is a geographic outlier when ALL three conditions hold:
+          (a) probability  <  p_max  (default 2 %)
+          (b) euclidean distance from the *dominant* scenario's centroid
+              exceeds dist_deg_threshold degrees  (default 5.5° ≈ 610 km)
+          (c) it is NOT the only scenario (guard against single-scenario sets)
+
+        Outlier probability is added to the geographically nearest
+        non-outlier scenario, keeping ΣP = 1 exactly.
+        """
+        # Respect explicit user request: if the user forced a specific k,
+        # do not silently remove any of their requested scenarios.
+        if user_forced:
+            return scenarios
+
+        if len(scenarios) <= 1:
+            return scenarios
+
+        # Use the dominant (highest-P) scenario as geographic reference
+        dominant = scenarios[0]   # list is sorted descending
+
+        outliers, keepers = [], []
+        for s in scenarios:
+            dist = math.sqrt((s.impact_lat - dominant.impact_lat) ** 2 +
+                             (s.impact_lon - dominant.impact_lon) ** 2)
+            if s.probability < p_max and dist > dist_deg_threshold:
+                outliers.append(s)
+            else:
+                keepers.append(s)
+
+        if not outliers or not keepers:
+            return scenarios   # nothing to do
+
+        # Redistribute each outlier's mass to geometrically nearest keeper
+        for out in outliers:
+            best_idx = min(
+                range(len(keepers)),
+                key=lambda i: math.sqrt(
+                    (keepers[i].impact_lat - out.impact_lat) ** 2 +
+                    (keepers[i].impact_lon - out.impact_lon) ** 2
+                )
+            )
+            k = keepers[best_idx]
+            from dataclasses import replace as dc_replace
+            keepers[best_idx] = dc_replace(
+                k, probability=round(k.probability + out.probability, 8)
+            )
+
+        # Re-normalise to handle floating-point drift
+        total_k = sum(s.probability for s in keepers)
+        if total_k > 1e-12:
+            from dataclasses import replace as dc_replace
+            keepers = [
+                dc_replace(s, probability=round(s.probability / total_k, 8))
+                for s in keepers
+            ]
+
+        keepers.sort(key=lambda s: s.probability, reverse=True)
+        return keepers
+
+    def _merge_nearby_clusters(
+        self,
+        scenarios: List["Scenario"],
+        min_sep_deg: float = 1.5,
+    ) -> List["Scenario"]:
+        """
+        Merge scenarios whose impact centroids are geographically close.
+
+        When the auto k-selection over-partitions a tight geographic region
+        (e.g. BIC picks k=5 but two Occidente sub-clusters sit only ~120 km
+        apart), those sub-clusters are spurious — they represent the same
+        physical impact zone fragmented by the clustering algorithm.
+
+        Algorithm (iterative, largest P first):
+          1. Find the pair with the smallest centroid distance.
+          2. If that distance < min_sep_deg, merge the lower-P into the
+             higher-P scenario (probability-weighted centroid, combined
+             reference storms, re-computed nearest locality).
+          3. Repeat until no pair is below the threshold.
+
+        Parameters
+        ----------
+        min_sep_deg : minimum allowed inter-cluster separation in degrees.
+                      Default 1.5° ~ 165 km, roughly half a Cuban region width.
+                      Scenarios closer than this are considered the same zone.
+        """
+        from dataclasses import replace as dc_replace
+
+        if len(scenarios) <= 1:
+            return scenarios
+
+        changed = True
+        while changed:
+            changed = False
+            n = len(scenarios)
+            best_dist, best_i, best_j = float('inf'), -1, -1
+            for i in range(n):
+                for j in range(i + 1, n):
+                    d = math.sqrt(
+                        (scenarios[i].impact_lat - scenarios[j].impact_lat) ** 2 +
+                        (scenarios[i].impact_lon - scenarios[j].impact_lon) ** 2
+                    )
+                    if d < best_dist:
+                        best_dist, best_i, best_j = d, i, j
+
+            if best_dist >= min_sep_deg or best_i < 0:
+                break   # all pairs adequately separated
+
+            # Merge best_j into best_i (i already has higher P after sort)
+            si = scenarios[best_i]
+            sj = scenarios[best_j]
+            merged_p = si.probability + sj.probability
+            # Guard: if both probabilities are effectively zero (can happen when
+            # regional conditioning pushes all weights to ~0), use equal weight
+            # to avoid division by zero.
+            if merged_p < 1e-300:
+                w = 0.5
+            else:
+                w = si.probability / merged_p   # weight of dominant cluster
+            mlat = round(w * si.impact_lat + (1 - w) * sj.impact_lat, 4)
+            mlon = round(w * si.impact_lon + (1 - w) * sj.impact_lon, 4)
+
+            # Re-derive nearest locality from merged centroid
+            try:
+                loc_name, loc_prov, loc_dist = nearest_locality(mlat, mlon)
+            except Exception:
+                loc_name  = si.impact_location
+                loc_prov  = si.impact_province
+                loc_dist  = 0.0
+
+            # Combine reference storms (deduplicated, dominant first)
+            merged_refs = list(dict.fromkeys(
+                si.reference_storms + sj.reference_storms
+            ))
+
+            merged = dc_replace(
+                si,
+                probability=round(merged_p, 8),
+                impact_lat=mlat,
+                impact_lon=mlon,
+                impact_location=loc_name,
+                impact_province=loc_prov,
+                reference_storms=merged_refs,
+            )
+
+            # Rebuild list without the absorbed scenario
+            scenarios = [
+                merged if k == best_i else scenarios[k]
+                for k in range(n) if k != best_j
+            ]
+            scenarios.sort(key=lambda s: s.probability, reverse=True)
+            changed = True
+
+        # Re-normalise after potential floating-point drift from repeated merges
+        total = sum(s.probability for s in scenarios)
+        if total > 1e-12 and abs(total - 1.0) > 1e-9:
+            from dataclasses import replace as dc_replace
+            scenarios = [
+                dc_replace(s, probability=round(s.probability / total, 8))
+                for s in scenarios
+            ]
+
+        return scenarios
+
+    def regional_probability_table(
+        self,
+        hurricane_name: str,
+        method: str = "gmm",
+    ) -> Dict[str, Any]:
+        """
+        Compute P(ω_s | R, τ) for all regions R and horizons τ.
+
+        This is the diagnostic table that shows how geographic conditioning
+        redistributes probability mass across regions as the forecast cone
+        narrows. For each (region, horizon) pair, we run generate_scenarios
+        with that region's conditioning and extract the dominant scenario
+        probability p*(R,τ) and entropy H(R,τ).
+
+        Returns:
+            Dict with structure:
+            {
+                "hurricane": str,
+                "regions": [CubaRegion, ...],
+                "horizons": [72, 48, 36, 24, 12],
+                "p_dominant": {R: {τ: float}},  # max P(ω|R,τ)
+                "entropy": {R: {τ: float}},      # H(ω|R,τ) in bits
+                "n_active": {R: {τ: int}},        # |{ω: P>0.01}|
+                "scenarios": {R: {τ: ScenarioSet}},
+                "hurricane_positions": {τ: (lat, lon)},
+                "distances_to_regions": {R: {τ: float}},  # km
+            }
+        """
+        # Find target hurricane
+        target_impact = None
+        for imp in self.impacts:
+            if imp.track.name.upper() == hurricane_name.upper():
+                target_impact = imp; break
+        if target_impact is None:
+            raise ValueError(f"Hurricane '{hurricane_name}' not found.")
+
+        regions = [CubaRegion.OCCIDENTE, CubaRegion.CENTRO, CubaRegion.ORIENTE]
+        horizons = list(HORIZONS)
+
+        result = {
+            "hurricane": hurricane_name,
+            "impact_region": target_impact.region.value,
+            "regions": [r.value for r in regions],
+            "horizons": horizons,
+            "p_dominant": {},
+            "entropy": {},
+            "n_active": {},
+            "scenarios": {},
+            "hurricane_positions": {},
+            "distances_to_regions": {},
+        }
+
+        # Hurricane positions at each horizon
+        for h in horizons:
+            pos = self._interpolate_position_at_horizon(target_impact, h)
+            result["hurricane_positions"][h] = pos
+
+        # Distances from hurricane position to each region centroid
+        for r in regions:
+            rv = r.value
+            result["distances_to_regions"][rv] = {}
+            for h in horizons:
+                pos = result["hurricane_positions"][h]
+                rc = REGION_CENTROIDS[r]
+                d = haversine_km(pos[0], pos[1], rc[0], rc[1])
+                result["distances_to_regions"][rv][h] = round(d, 1)
+
+        # Generate conditioned scenarios for each (region, horizon)
+        for r in regions:
+            rv = r.value
+            result["p_dominant"][rv] = {}
+            result["entropy"][rv] = {}
+            result["n_active"][rv] = {}
+            result["scenarios"][rv] = {}
+
+            for h in horizons:
+                ss = self.generate_scenarios(
+                    hurricane_name, h, target_region=r, method=method)
+                probs = [s.probability for s in ss.scenarios]
+
+                if probs:
+                    ent = -sum(p * math.log2(p) for p in probs if p > 1e-15)
+                    active = sum(1 for p in probs if p > 0.01)
+                    p_dom = max(probs)
+                else:
+                    # Region physically unreachable at horizon τ:
+                    # ΣP = 0, H = 0, no active scenarios.
+                    ent, active, p_dom = 0.0, 0, 0.0
+
+                result["p_dominant"][rv][h] = round(p_dom, 6)
+                result["entropy"][rv][h] = round(ent, 4)
+                result["n_active"][rv][h] = active
+                result["scenarios"][rv][h] = ss
+
+        return result
+
     def _single_scenario_fallback(
         self, impact: CubaImpact, horizon: int, region: CubaRegion
     ) -> ScenarioSet:
-        """Fallback when insufficient analogs for clustering."""
+        """Fallback when insufficient analogs for clustering.
+
+        When the requested region differs from the target hurricane's natural
+        impact region, the scenario is *region-anchored*: its impact coordinates
+        are placed at the regional population-weighted centroid rather than at
+        the target's historical impact point. This preserves the disjointness
+        of an explicit region request — selecting R must yield a scenario inside R.
+        """
+        # Anchor coordinates: target's own impact if regions match, else
+        # the population-weighted centroid of the requested region.
+        if impact.region == region:
+            anchor_lat = impact.closest_point.lat
+            anchor_lon = impact.closest_point.lon
+        else:
+            anchor_lat, anchor_lon = REGION_CENTROIDS[region]
+        loc_name, loc_prov, loc_dist = nearest_locality(anchor_lat, anchor_lon)
+
         s = Scenario(
             id=1, label=category_label(impact.category_at_closest),
             probability=1.0,
@@ -1699,8 +2462,21 @@ class ScenarioGenerator:
             demand_factor=1.0,
             region=region, horizon_hours=horizon,
             reference_storms=[impact.track.name],
-            description=f"Escenario único (datos insuficientes para clustering). "
-                        f"Basado en {impact.track.name}.",
+            description=(
+                f"Escenario único anclado en {region.value} "
+                f"(análogos insuficientes en la región para clustering). "
+                f"Severidad basada en {impact.track.name}."
+            ),
+            impact_lat=round(anchor_lat, 4),
+            impact_lon=round(anchor_lon, 4),
+            impact_location=loc_name,
+            impact_province=loc_prov,
+            parameters={
+                "cluster_size": 1,
+                "fallback": True,
+                "region_anchored": impact.region != region,
+                "nearest_locality_km": round(loc_dist, 1),
+            },
         )
         return ScenarioSet(
             hurricane_name=impact.track.name,
@@ -2234,6 +3010,11 @@ class HurricaneScenarioEngine:
         """Check NHC for active storms threatening Cuba."""
         storms = NHCRealTimeClient.fetch_active_storms()
         return NHCRealTimeClient.check_cuba_threat(storms)
+
+    def regional_table(self, hurricane_name: str, method: str = "gmm") -> Dict:
+        """Compute P(ω|R,τ) table for all regions and horizons."""
+        return self.generator.regional_probability_table(
+            hurricane_name, method=method)
 
     def summary(self) -> str:
         """Print database summary."""

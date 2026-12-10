@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Modulo V: Generador de Escenarios de Huracan - Interfaz Grafica v2.1
+Modulo V: Generador de Escenarios de Huracan - Interfaz Grafica v2.3
 Compatible con GeneradorEscenariosHuracan.py v2.0
 
 Pestanas:
   1. Analisis Historico (escenarios + coordenadas de impacto)
-  2. Cascada Temporal (convergencia bayesiana 72-12h)
-  3. Analisis y Reportes (graficos + exportacion Excel)
-  4. Tiempo Real NHC
-  5. Catalogo
+  2. Poblacion Expuesta (subgrafo regional G_H + demandas f_h_i^s, f_h_i^0)
+  3. Cascada Temporal (convergencia bayesiana 72-12h)
+  4. Analisis y Reportes (14 graficos + exportacion Excel 11 hojas)
+  5. Tiempo Real NHC
+  6. Catalogo
+  7. Base de Datos
+
+Novedad v2.3 (Seccion 3.3.6 de la tesis):
+  - Integracion del Modulo de Estimacion de Exposicion Poblacional (MEEP)
+  - Pestana 2 "Poblacion Expuesta" con subgrafo regional G_H y demandas
+  - Grafico de cadena nominal -> escenarios -> poblacion
+  - Exportacion de paquete (G_H, f^0, {f^s}) consumible por lab_virtual.py
 
 Dependencias: PyQt6, numpy, scipy, matplotlib, openpyxl
+Archivos requeridos en el mismo directorio:
+  - GeneradorEscenariosHuracan.py    (motor)
+  - MEEPModule.py                    (Algoritmo VI - MEEP)
+  - cuba_municipios.csv              (168 municipios ONEI 2023)
 Autor: Y. Fernandez-Fernandez - UPEC
-Version: 2.1 - Febrero 2026
+Version: 2.3 - Mayo 2026
 """
 
 import sys
@@ -28,7 +40,7 @@ from PyQt6.QtWidgets import (
     QGridLayout, QTabWidget, QGroupBox, QLabel, QComboBox, QPushButton,
     QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit, QProgressBar,
     QSplitter, QFrame, QHeaderView, QFileDialog, QMessageBox,
-    QSizePolicy, QStatusBar, QScrollArea
+    QSizePolicy, QStatusBar, QScrollArea, QDialog
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import (
@@ -54,6 +66,18 @@ try:
 except ImportError as e:
     ENGINE_OK = False
     ENGINE_ERROR = str(e)
+
+# --- Modulo MEEP: Algoritmo VI de Seccion 3.3.6 ---
+try:
+    from MEEPModule import (
+        cargar_municipios_csv, ejecutar_meep,
+        Municipio, ScenarioMEEP, TrackPoint, WindRadii,
+        H_SIZES, PI_H,
+    )
+    MEEP_OK = True
+except ImportError as e:
+    MEEP_OK = False
+    MEEP_ERROR = str(e)
 
 try:
     import openpyxl
@@ -158,16 +182,37 @@ class ProbabilityBar(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width() - 4, self.height() - 8
         x = 2
+        # First pass: draw colored segments
+        positions = []
         for prob, color, label in self._segments:
             seg_w = max(2, int(w * prob))
             painter.setBrush(QBrush(QColor(color)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(int(x), 4, seg_w, h, 3, 3)
+            positions.append((int(x), seg_w, color, label))
+            x += seg_w + 1
+        # Second pass: labels inside wide segments, above narrow ones
+        painter.setFont(QFont("Arial", 8, QFont.Weight.Bold))
+        for sx, seg_w, color, label in positions:
             if seg_w > 50:
                 painter.setPen(QPen(QColor("white")))
-                painter.setFont(QFont("Arial", 8, QFont.Weight.Bold))
-                painter.drawText(int(x)+4, 4, seg_w-8, h, Qt.AlignmentFlag.AlignVCenter, label)
-            x += seg_w + 1
+                painter.drawText(sx+4, 4, seg_w-8, h,
+                                 Qt.AlignmentFlag.AlignVCenter, label)
+            elif seg_w >= 2:
+                # Draw label above the bar with a small tick line
+                painter.setPen(QPen(QColor(color)))
+                cx = sx + seg_w // 2
+                painter.drawLine(cx, 4, cx, 2)
+                fm = painter.fontMetrics()
+                lw = fm.horizontalAdvance(label) + 4
+                lh = fm.height()
+                lx = max(0, min(cx - lw//2, self.width() - lw - 2))
+                painter.setBrush(QBrush(QColor(255, 255, 255, 210)))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(lx, 0, lw, lh, 2, 2)
+                painter.setPen(QPen(QColor(color)))
+                painter.drawText(lx+2, 0, lw-4, lh,
+                                 Qt.AlignmentFlag.AlignVCenter, label)
         painter.end()
 
 
@@ -212,16 +257,22 @@ class WorkerThread(QThread):
                 self.finished.emit(result)
 
             elif self.task == "full_analysis":
-                name = self.params["hurricane_name"]
-                region = self.params.get("region")
+                name    = self.params["hurricane_name"]
+                region  = self.params.get("region")
+                n_sc    = self.params.get("n_scenarios", None)
+                method  = self.params.get("method", "gmm")   # Tab 1 selected method
+                horizon = self.params.get("horizon", 48)     # Tab 1 selected horizon
 
                 self.progress.emit("Cascada temporal...", 15)
-                cascade = self.engine.cascade(name, region=region, method="gmm")
+                cascade = self.engine.cascade(name, region=region, method=method,
+                                              n_scenarios=n_sc)
 
                 self.progress.emit("Comparando metodos...", 40)
                 compare = {}
                 for m in ["gmm", "kmeans"]:
-                    compare[m] = self.engine.analyze(name, horizon=48, region=region, method=m)
+                    compare[m] = self.engine.analyze(name, horizon=horizon,
+                                                     region=region, method=m,
+                                                     n_scenarios=n_sc)
 
                 self.progress.emit("Seleccion optima k...", 60)
                 target_impact = None
@@ -255,11 +306,15 @@ class WorkerThread(QThread):
                         "provinces": imp_a.provinces_affected,
                     })
 
+                self.progress.emit("Tabla regional P(ω|R,τ)...", 90)
+                reg_table = self.engine.regional_table(name)
+
                 self.progress.emit("Listo", 100)
                 self.finished.emit({
                     "type": "full_analysis", "cascade": cascade,
                     "compare": compare, "k_silhouettes": k_sil, "k_bics": k_bic,
                     "analog_details": analog_details, "target": target_impact,
+                    "regional_table": reg_table, "ref_horizon": horizon,
                 })
 
             elif self.task == "realtime":
@@ -296,7 +351,19 @@ class Charts:
         sh = sorted(cascade.keys(), reverse=True)
         hlabels = ["%dh" % h for h in sh]
         if not sh: return fig
-        scenario_ids = sorted(set(s.id for s in cascade[sh[0]].scenarios))
+        # Only track scenario IDs that appear (P > 0) in at least 2 horizons.
+        # This suppresses "ghost" scenarios that exist at one horizon only
+        # (e.g. a cluster that is merged by the geographic filter at shorter
+        # horizons), which would otherwise appear as flat P=0 lines and
+        # confuse users who see fewer scenarios in Tab 1.
+        from collections import Counter
+        id_count = Counter(
+            s.id
+            for ss in cascade.values()
+            for s in ss.scenarios
+            if s.probability > 1e-10
+        )
+        scenario_ids = sorted(sid for sid, cnt in id_count.items() if cnt >= 2)
         lc = ["#E74C3C","#2980B9","#27AE60","#F39C12","#8B008B","#00CED1"]
         mk = ["o","s","^","D","v","P"]
         for idx, sid in enumerate(scenario_ids):
@@ -360,7 +427,7 @@ class Charts:
         return fig
 
     @staticmethod
-    def method_cmp(compare):
+    def method_cmp(compare, horizon=48):
         fig, axes = plt.subplots(1, 2, figsize=(8, 3.5), dpi=120)
         for idx, (method, ss) in enumerate(compare.items()):
             ax = axes[idx]
@@ -373,7 +440,7 @@ class Charts:
             if ss.bic is not None: t += " BIC=%.1f" % ss.bic
             pub_style(ax, t, "Escenario", "P(omega)")
             ax.set_ylim(0, max(probs)*1.25 if probs else 1)
-        fig.suptitle("Comparacion de Metodos (48h)", fontsize=11,
+        fig.suptitle("Comparacion de Metodos (%dh)" % horizon, fontsize=11,
                      fontweight="bold", color="#1A5276", y=1.02)
         fig.tight_layout(); return fig
 
@@ -486,6 +553,8 @@ class Charts:
         sh = sorted(cascade.keys(), reverse=True)
         for h in sh:
             ss = cascade[h]
+            if not ss.scenarios:
+                continue   # region unreachable at this horizon — skip
             best = max(ss.scenarios, key=lambda s: s.probability)
             if best.impact_lat == 0: continue
             color = HORIZON_COLORS.get(h, "#1A5276")
@@ -502,6 +571,1676 @@ class Charts:
                   "Longitud", "Latitud", grid=True)
         ax.set_xlim(-86, -73.5); ax.set_ylim(19.5, 24)
         fig.tight_layout(); return fig
+
+    # ─── NUEVOS GRAFICOS (solo dependientes de características del huracán) ───
+
+    @staticmethod
+    def radar_escenarios(ss):
+        """Radar/spider comparando escenarios en 5 dimensiones normalizadas."""
+        scenarios = ss.scenarios
+        if not scenarios or len(scenarios) < 2:
+            fig, ax = plt.subplots(figsize=(5, 4), dpi=120)
+            ax.text(0.5, 0.5, "Requiere ≥ 2 escenarios", ha="center", va="center")
+            return fig
+
+        dims = ["Categoría", "Viento", "Demanda\nη", "Latitud", "Tránsito"]
+        n_dims = len(dims)
+        angles = np.linspace(0, 2*np.pi, n_dims, endpoint=False).tolist()
+        angles += angles[:1]  # cerrar polígono
+
+        fig, ax = plt.subplots(figsize=(5.5, 4.5), dpi=120,
+                               subplot_kw=dict(polar=True))
+        lc = ["#E74C3C", "#2980B9", "#27AE60", "#F39C12", "#8B008B", "#00CED1"]
+
+        for idx, s in enumerate(scenarios):
+            # Skip scenarios so small they're invisible on radar (< 0.1%)
+            if s.probability < 0.001 and idx > 0:
+                continue
+            p = s.parameters
+            vals = [
+                s.category / 5.0,
+                min(s.max_wind_kt / 185.0, 1.0),
+                min(s.demand_factor / 1.5, 1.0),
+                min((s.impact_lat - 19.5) / 4.0, 1.0) if s.impact_lat > 0 else 0,
+                min(float(p.get("avg_transit_h", 24)) / 48.0, 1.0),
+            ]
+            vals += vals[:1]
+            c = lc[idx % len(lc)]
+            ax.fill(angles, vals, alpha=0.15, color=c)
+            # Adaptive P precision: show enough decimals to distinguish from 0
+            if s.probability >= 0.01:
+                p_fmt = "%.2f" % s.probability
+            elif s.probability >= 0.001:
+                p_fmt = "%.3f" % s.probability
+            else:
+                p_fmt = "%.4f" % s.probability
+            ax.plot(angles, vals, "-o", color=c, linewidth=2, markersize=5,
+                    label="$\\omega_{%d}$ P=%s" % (s.id, p_fmt))
+
+        ax.set_xticks(angles[:-1])
+        ax.set_xticklabels(dims, fontsize=8)
+        ax.set_ylim(0, 1.1)
+        ax.set_yticks([0.25, 0.50, 0.75, 1.0])
+        ax.set_yticklabels(["0.25", "0.50", "0.75", "1.0"], fontsize=7, color="gray")
+        ax.set_title("Perfil Multidimensional de Escenarios (%dh)" % ss.horizon_hours,
+                     fontsize=10, fontweight="bold", color="#1A5276", pad=15)
+        ax.legend(fontsize=7, loc="upper right", bbox_to_anchor=(1.35, 1.1))
+        fig.tight_layout()
+        return fig
+
+    @staticmethod
+    def convergencia_pdom(cascade):
+        """p*(τ) dominante y escenarios activos a lo largo de horizontes."""
+        fig, ax1 = plt.subplots(figsize=(5.5, 3.8), dpi=120)
+        sh = sorted(cascade.keys(), reverse=True)
+        if not sh:
+            return fig
+
+        p_doms = []
+        n_active = []
+        for h in sh:
+            probs = [s.probability for s in cascade[h].scenarios]
+            p_doms.append(max(probs))
+            n_active.append(sum(1 for p in probs if p > 0.01))
+
+        labels = ["%dh" % h for h in sh]
+        x = range(len(sh))
+
+        # Eje primario: p*
+        color1 = "#E74C3C"
+        ax1.plot(x, p_doms, "-s", color=color1, linewidth=2.5, markersize=8,
+                 label="$P(\\omega^*|\\tau)$", zorder=5)
+        ax1.fill_between(x, 0, p_doms, alpha=0.12, color=color1)
+        for i, p in enumerate(p_doms):
+            ax1.text(i, p + 0.03, "%.3f" % p, ha="center", fontsize=8,
+                     fontweight="bold", color=color1)
+        ax1.set_xlabel("Horizonte de Pronóstico")
+        ax1.set_ylabel("$P(\\omega^*|\\tau)$", color=color1)
+        ax1.tick_params(axis="y", labelcolor=color1)
+        ax1.set_ylim(0, 1.15)
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(labels)
+
+        # Eje secundario: escenarios activos
+        ax2 = ax1.twinx()
+        color2 = "#2980B9"
+        ax2.bar(x, n_active, alpha=0.3, color=color2, width=0.4, label="Activos (P>0.01)")
+        ax2.set_ylabel("Escenarios Activos", color=color2)
+        ax2.tick_params(axis="y", labelcolor=color2)
+        ax2.set_ylim(0, max(n_active) + 2)
+
+        pub_style(ax1, "Convergencia Probabilidad Dominante",
+                  "Horizonte de Pronóstico", "")
+        lines1, lab1 = ax1.get_legend_handles_labels()
+        lines2, lab2 = ax2.get_legend_handles_labels()
+        ax1.legend(lines1 + lines2, lab1 + lab2, fontsize=8, loc="center right")
+        fig.tight_layout()
+        return fig
+
+    @staticmethod
+    def perfil_viento(cascade):
+        """Velocidad de viento por escenario a lo largo de horizontes."""
+        fig, ax = plt.subplots(figsize=(5.5, 3.8), dpi=120)
+        sh = sorted(cascade.keys(), reverse=True)
+        if not sh:
+            return fig
+
+        # Obtener IDs de escenarios del primer horizonte
+        first = cascade[sh[0]]
+        scenario_ids = sorted(s.id for s in first.scenarios)
+        lc = ["#E74C3C", "#2980B9", "#27AE60", "#F39C12", "#8B008B", "#00CED1"]
+        mk = ["o", "s", "^", "D", "v", "P"]
+
+        labels = ["%dh" % h for h in sh]
+        for idx, sid in enumerate(scenario_ids):
+            winds = []
+            for h in sh:
+                w = 0
+                for s in cascade[h].scenarios:
+                    if s.id == sid:
+                        w = s.max_wind_kt; break
+                winds.append(w)
+            c = lc[idx % len(lc)]; m = mk[idx % len(mk)]
+            ax.plot(labels, winds, "-" + m, color=c, linewidth=2, markersize=7,
+                    label="$\\omega_{%d}$ (%d kt)" % (sid, winds[-1] if winds else 0))
+
+        # Umbrales de categoría
+        for cat, kt, clr in [(1, 64, "#3498DB"), (3, 96, "#F1C40F"), (5, 137, "#E74C3C")]:
+            ax.axhline(y=kt, color=clr, linestyle=":", alpha=0.5, linewidth=1)
+            ax.text(len(sh) - 0.5, kt + 2, "Cat%d" % cat, fontsize=7, color=clr, alpha=0.7)
+
+        pub_style(ax, "Perfil de Viento por Escenario",
+                  "Horizonte", "Viento Máximo (kt)")
+        ax.legend(fontsize=7, loc="best", framealpha=0.9)
+        fig.tight_layout()
+        return fig
+
+    @staticmethod
+    def analogos_mapa(analog_details, target=None, cuba_coast=None):
+        """Dispersión geográfica de análogos históricos."""
+        fig, ax = plt.subplots(figsize=(6, 3.8), dpi=120)
+
+        # Dibujar contorno Cuba
+        if cuba_coast:
+            nc = [(lat, lon) for lat, lon in cuba_coast if lat > 21.3 or lon > -83]
+            sc = [(lat, lon) for lat, lon in cuba_coast if lat <= 21.3 or lon <= -83]
+            nc.sort(key=lambda p: p[1]); sc.sort(key=lambda p: p[1])
+            if nc:
+                ax.plot([p[1] for p in nc], [p[0] for p in nc],
+                        "-", color="#A0A0A0", linewidth=1.5, alpha=0.5)
+            if sc:
+                ax.plot([p[1] for p in sc], [p[0] for p in sc],
+                        "-", color="#A0A0A0", linewidth=1.5, alpha=0.5)
+            all_pts = sorted(cuba_coast, key=lambda p: p[1])
+            ax.fill([p[1] for p in all_pts], [p[0] for p in all_pts],
+                    alpha=0.08, color="#2C3E50")
+
+        cat_colors = {1: "#3498DB", 2: "#2ECC71", 3: "#F1C40F",
+                      4: "#E67E22", 5: "#E74C3C"}
+
+        if analog_details:
+            for a in analog_details:
+                cat = a.get("category", 1)
+                sim = a.get("similarity", 0.5)
+                size = max(30, sim * 200)
+                c = cat_colors.get(cat, "#1A5276")
+                ax.scatter(a["lon"], a["lat"], s=size, c=c, alpha=0.7,
+                           edgecolors="black", linewidth=0.5, zorder=4)
+                if sim > 0.7:
+                    ax.annotate(a["name"][:8], (a["lon"], a["lat"]),
+                                textcoords="offset points", xytext=(6, 4),
+                                fontsize=6, alpha=0.8)
+
+        if target:
+            ax.plot(target.closest_point.lon, target.closest_point.lat,
+                    "*", color="red", markersize=14,
+                    markeredgecolor="black", markeredgewidth=0.8,
+                    zorder=10, label="Objetivo")
+
+        # Leyenda de categorías
+        from matplotlib.lines import Line2D
+        handles = [Line2D([0], [0], marker="o", color="w",
+                          markerfacecolor=cat_colors.get(c, "#999"),
+                          markeredgecolor="black", markersize=7,
+                          label="Cat %d" % c) for c in sorted(cat_colors.keys())]
+        if target:
+            handles.append(Line2D([0], [0], marker="*", color="w",
+                                  markerfacecolor="red", markeredgecolor="black",
+                                  markersize=10, label="Objetivo"))
+        ax.legend(handles=handles, fontsize=7, loc="lower left", framealpha=0.9)
+
+        pub_style(ax, "Dispersión Geográfica de Análogos Históricos",
+                  "Longitud", "Latitud", grid=True)
+        ax.set_xlim(-86, -73.5); ax.set_ylim(19.5, 24)
+        ax.set_aspect("auto")
+        fig.tight_layout()
+        return fig
+
+    @staticmethod
+    def regional_conditioning(reg_table):
+        """
+        Mapa de calor P(ω*|R,τ) — convergencia regional del cono de pronóstico.
+
+        Shows how the dominant scenario probability evolves across regions
+        and horizons, revealing the geographic cone narrowing effect.
+        """
+        if not reg_table:
+            fig, ax = plt.subplots(figsize=(6, 4), dpi=120)
+            ax.text(0.5, 0.5, "Sin datos regionales", ha="center", va="center")
+            return fig
+
+        regions = reg_table["regions"]     # ["Occidente","Centro","Oriente"]
+        horizons = reg_table["horizons"]   # [72,48,36,24,12]
+        impact_reg = reg_table.get("impact_region", "")
+
+        # Build matrix: rows=regions, cols=horizons
+        # Upper panel: p* dominant
+        # Lower panel: entropy H
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6, 5), dpi=120,
+                                         gridspec_kw={"height_ratios": [1, 1]})
+
+        # --- Panel 1: p* heatmap ---
+        p_matrix = np.zeros((len(regions), len(horizons)))
+        for i, r in enumerate(regions):
+            for j, h in enumerate(horizons):
+                p_matrix[i, j] = reg_table["p_dominant"][r][h]
+
+        im1 = ax1.imshow(p_matrix, aspect="auto", cmap="YlOrRd",
+                          vmin=0.2, vmax=1.0)
+        ax1.set_xticks(range(len(horizons)))
+        ax1.set_xticklabels(["%dh" % h for h in horizons], fontsize=9)
+        ax1.set_yticks(range(len(regions)))
+        ylabels = []
+        for r in regions:
+            lbl = r
+            if r == impact_reg:
+                lbl += " ◄"
+            ylabels.append(lbl)
+        ax1.set_yticklabels(ylabels, fontsize=9)
+
+        # Annotate cells
+        for i in range(len(regions)):
+            for j in range(len(horizons)):
+                v = p_matrix[i, j]
+                color = "white" if v > 0.7 else "black"
+                ax1.text(j, i, "%.3f" % v, ha="center", va="center",
+                         fontsize=8, fontweight="bold", color=color)
+
+        ax1.set_title("$P(\\omega^*|R,\\tau)$ — Prob. Dominante por Región",
+                       fontsize=10, fontweight="bold", color="#1A5276", pad=8)
+        fig.colorbar(im1, ax=ax1, shrink=0.8, label="$P(\\omega^*)$")
+
+        # --- Panel 2: Entropy heatmap ---
+        h_matrix = np.zeros((len(regions), len(horizons)))
+        for i, r in enumerate(regions):
+            for j, h in enumerate(horizons):
+                h_matrix[i, j] = reg_table["entropy"][r][h]
+
+        im2 = ax2.imshow(h_matrix, aspect="auto", cmap="YlGnBu",
+                          vmin=0, vmax=2.5)
+        ax2.set_xticks(range(len(horizons)))
+        ax2.set_xticklabels(["%dh" % h for h in horizons], fontsize=9)
+        ax2.set_yticks(range(len(regions)))
+        ax2.set_yticklabels(ylabels, fontsize=9)
+
+        for i in range(len(regions)):
+            for j in range(len(horizons)):
+                v = h_matrix[i, j]
+                color = "white" if v > 1.5 else "black"
+                ax2.text(j, i, "%.2f" % v, ha="center", va="center",
+                         fontsize=8, fontweight="bold", color=color)
+
+        ax2.set_title("$H(\\omega|R,\\tau)$ — Entropía (bits) por Región",
+                       fontsize=10, fontweight="bold", color="#1A5276", pad=8)
+        ax2.set_xlabel("Horizonte de Pronóstico", fontsize=9)
+        fig.colorbar(im2, ax=ax2, shrink=0.8, label="H (bits)")
+
+        fig.tight_layout()
+        return fig
+
+
+# =============================================================================
+# MEEP — Modulo de Estimacion de Exposicion Poblacional (Seccion 3.3.6)
+# =============================================================================
+
+import os as _os_meep
+import csv as _csv_meep
+import json as _json_meep
+
+def _meep_ruta_csv():
+    """Localiza cuba_municipios.csv en el directorio del modulo o el CWD."""
+    here = _os_meep.path.dirname(_os_meep.path.abspath(__file__))
+    cand = [
+        _os_meep.path.join(here, "cuba_municipios.csv"),
+        _os_meep.path.join(_os_meep.getcwd(), "cuba_municipios.csv"),
+        "cuba_municipios.csv",
+    ]
+    for p in cand:
+        if _os_meep.path.exists(p):
+            return p
+    return None
+
+
+def _meep_construir_trayectoria(scenario, n_puntos=5):
+    """
+    Reconstruye la trayectoria del centroide xi_bar^s a partir del Scenario
+    del motor. Usa impact_lat/impact_lon como punto de máxima aproximación y
+    genera 5 puntos cada 3h.
+
+    La región del escenario se usa para acotar el footprint: el radio R34 se
+    calibra con valores empíricos HURDAT2 por intensidad (más conservadores
+    que el modelo paramétrico genérico), y se aplica un buffer_lon que evita
+    que el footprint de un escenario regional se desborde hacia otras regiones.
+    Esto garantiza que la Tabla de la pestaña 2 refleje únicamente los
+    municipios del subgrafo regional que cada escenario realmente amenaza.
+    """
+    if not MEEP_OK:
+        return []
+    impact_lat = float(getattr(scenario, "impact_lat", 0.0))
+    impact_lon = float(getattr(scenario, "impact_lon", 0.0))
+    wind_kt    = float(getattr(scenario, "max_wind_kt", 65.0))
+
+    bearing    = float(getattr(scenario, "bearing_deg", 315.0))
+    speed_kts  = float(getattr(scenario, "translation_speed_kt", 10.0))
+    if speed_kts <= 0:
+        speed_kts = 10.0
+
+    # Radios R34 empíricos HURDAT2 por intensidad (percentil 60 Cuba 2000-2022)
+    # Más conservadores que Powell-Reinhold genérico; evitan desbordamiento regional
+    if wind_kt < 50:
+        R34 = 65.0
+    elif wind_kt < 65:
+        R34 = 90.0
+    elif wind_kt < 83:   # Cat 1
+        R34 = 110.0
+    elif wind_kt < 96:   # Cat 2
+        R34 = 130.0
+    elif wind_kt < 113:  # Cat 3
+        R34 = 150.0
+    elif wind_kt < 137:  # Cat 4
+        R34 = 170.0
+    else:                # Cat 5
+        R34 = 190.0
+
+    R64 = 0.0
+    if wind_kt >= 64:
+        R64 = max(35.0, 0.45 * wind_kt)
+
+    radii_imp = WindRadii(
+        R34_NE=R34,        R34_SE=R34,
+        R34_SW=R34 * 0.70, R34_NW=R34 * 0.70,
+        R64_NE=R64,        R64_SE=R64,
+        R64_SW=R64 * 0.65, R64_NW=R64 * 0.65,
+    )
+    radii_lat = WindRadii(
+        R34_NE=R34 * 0.60, R34_SE=R34 * 0.60,
+        R34_SW=R34 * 0.40, R34_NW=R34 * 0.40,
+    )
+
+    bearing_rad  = math.radians(bearing)
+    speed_deg_h  = (speed_kts * 1.852) / 111.0
+    half = n_puntos // 2
+    track = []
+    for i in range(-half, half + 1):
+        dt_h  = i * 3.0
+        dlat  = -math.cos(bearing_rad) * speed_deg_h * dt_h
+        dlon  = (-math.sin(bearing_rad) * speed_deg_h * dt_h
+                 / max(0.3, math.cos(math.radians(impact_lat))))
+        radii_pt = radii_imp if i == 0 else radii_lat
+        track.append(TrackPoint(
+            t_offset_h=float(dt_h),
+            latitud=impact_lat + dlat,
+            longitud=impact_lon + dlon,
+            viento_kt=wind_kt * max(0.7, 1.0 - 0.08 * abs(i)),
+            radii=radii_pt,
+        ))
+    return track
+
+
+def _meep_adaptar_scenarioset(scenarioset):
+    """ScenarioSet del motor MGEA -> lista de ScenarioMEEP para el Algoritmo VI."""
+    if not MEEP_OK:
+        return []
+    # Ventanas lon por región (con buffer de 1.5° absorbido en MEEPModule)
+    REGION_LON = {
+        "Occidente": (-85.0, -81.5),
+        "Centro":    (-81.5, -77.0),
+        "Oriente":   (-77.0, -74.0),
+    }
+    out = []
+    for sc in scenarioset.scenarios:
+        track = _meep_construir_trayectoria(sc)
+        region_str = getattr(sc.region, "value", str(getattr(sc, "region", "")))
+        lon_range = REGION_LON.get(region_str, None)
+        out.append(ScenarioMEEP(
+            scenario_id="w%d" % int(sc.id),
+            probabilidad=float(sc.probability),
+            eta_s=float(getattr(sc, "demand_factor", 1.0)),
+            trayectoria=track,
+            region_lon_range=lon_range,
+        ))
+    return out
+
+
+class MEEPRunner:
+    """Cachea el resultado del Algoritmo VI tras ejecutar sobre un ScenarioSet."""
+    def __init__(self):
+        self.municipios_cuba = None
+        self.resultado = None
+        self.csv_path = _meep_ruta_csv()
+        self.error_msg = None
+        if MEEP_OK and self.csv_path:
+            try:
+                self.municipios_cuba = cargar_municipios_csv(self.csv_path)
+            except Exception as e:
+                self.error_msg = str(e)
+                self.municipios_cuba = None
+
+    @property
+    def disponible(self):
+        return MEEP_OK and self.municipios_cuba is not None
+
+    def ejecutar(self, scenarioset):
+        if not self.disponible:
+            return None
+        try:
+            escenarios = _meep_adaptar_scenarioset(scenarioset)
+            self.resultado = ejecutar_meep(self.municipios_cuba, escenarios)
+            return self.resultado
+        except Exception as e:
+            self.error_msg = str(e)
+            self.resultado = None
+            return None
+
+
+class ChartsMEEP:
+    """Grafico de la cadena nominal -> escenarios -> poblacion (Sec 3.3.6)."""
+
+    @staticmethod
+    def cadena_nominal_escenarios(resultado, scenarioset):
+        fig, ax = plt.subplots(figsize=(7.0, 4.2), dpi=120)
+        # Solo municipios afectados por escenarios de pestaña 1
+        sids_tab1 = {"w%d" % int(s.id) for s in scenarioset.scenarios}
+        afect = resultado.subgrafo.afectados_por_escenario
+        municipios = [
+            m.municipio_id for m in resultado.subgrafo.municipios_origen
+            if any(m.municipio_id in afect.get(sid, []) for sid in sids_tab1)
+        ]
+        if not municipios:
+            ax.text(0.5, 0.5, "Sin municipios en el subgrafo G_H",
+                    ha="center", va="center", transform=ax.transAxes)
+            return fig
+
+        # ── Datos: nominal + escenarios ────────────────────────────────
+        nominal_por_h = {h: 0 for h in H_SIZES}
+        for h in H_SIZES:
+            for i in municipios:
+                nominal_por_h[h] += resultado.demanda_nominal.get((h, i), 0)
+
+        scs_ord = sorted(scenarioset.scenarios, key=lambda s: -s.probability)
+        labels = ["NOMINAL\n(η=1)"]
+        vals_h = {h: [nominal_por_h[h]] for h in H_SIZES}
+        probs_lbl = ["línea base\nhistórica real"]
+
+        for sc in scs_ord:
+            sid = "w%d" % int(sc.id)
+            labels.append("$\\omega_{%d}$" % sc.id)
+            probs_lbl.append("P=%.2f" % sc.probability)
+            for h in H_SIZES:
+                tot = sum(resultado.demanda_estocastica.get((sid, h, i), 0) for i in municipios)
+                vals_h[h].append(tot)
+
+        # ── Guarda defensiva: longitudes consistentes ──────────────────
+        n_bars = len(labels)
+        for h in H_SIZES:
+            if len(vals_h[h]) != n_bars:
+                # rellenar con ceros si algún escenario quedó incompleto
+                vals_h[h] = (vals_h[h] + [0] * n_bars)[:n_bars]
+        if len(probs_lbl) != n_bars:
+            probs_lbl = (probs_lbl + [""] * n_bars)[:n_bars]
+
+        # ── Barras apiladas ────────────────────────────────────────────
+        x = np.arange(n_bars)
+        bottoms = np.zeros(n_bars)
+        cmap = ["#1A5276", "#2980B9", "#27AE60", "#F39C12", "#E74C3C"]
+        for idx, h in enumerate(H_SIZES):
+            v = np.array(vals_h[h], dtype=float)
+            ax.bar(x, v, bottom=bottoms, color=cmap[idx % len(cmap)],
+                   edgecolor="white", linewidth=0.6, label="h=%d" % h)
+            bottoms += v
+
+        # ── Resaltado de barra NOMINAL ─────────────────────────────────
+        if bottoms[0] > 0:
+            ax.bar([0], [bottoms[0]], color="none",
+                   edgecolor=COLORS["accent"], linewidth=2.5, linestyle="--")
+
+        # ── Etiquetas con escala segura (max>0) ────────────────────────
+        bot_max = float(bottoms.max()) if bottoms.size else 0.0
+        if bot_max <= 0:
+            bot_max = 1.0  # evita división por cero / NaN en escalado
+        for i in range(n_bars):
+            ax.text(i, bottoms[i] + bot_max * 0.02,
+                    "%s fam" % f"{int(bottoms[i]):,}",
+                    ha="center", va="bottom", fontsize=8, fontweight="bold")
+            prob = probs_lbl[i] if i < len(probs_lbl) else ""
+            if prob:
+                ax.text(i, -bot_max * 0.04, prob, ha="center", va="top",
+                        fontsize=7, color=COLORS["primary_light"])
+
+        ax.set_xticks(x); ax.set_xticklabels(labels)
+        pub_style(ax, "Demanda Familiar: Nominal vs. Escenarios", "",
+                  "Familias por evacuar (apiladas por tamano h)")
+        ax.legend(fontsize=7, ncol=5, loc="upper right", framealpha=0.9)
+        # Ajuste de límites para acomodar etiquetas inferiores y superiores
+        ax.set_ylim(-bot_max * 0.10, bot_max * 1.15)
+
+        n_muni_tab1 = len(municipios)
+        n_muni_gh = resultado.metadatos["n_municipios_subgrafo"]
+        pob_tab1 = sum(
+            m.poblacion for m in resultado.subgrafo.municipios_origen
+            if m.municipio_id in municipios
+        )
+        ax.text(0.02, 0.98,
+                "Municipios pestaña 1: %d / %d en G_H | Pob. expuesta: %s hab." %
+                (n_muni_tab1, n_muni_gh, f"{pob_tab1:,}"),
+                transform=ax.transAxes, fontsize=8, va="top",
+                bbox=dict(boxstyle="round,pad=0.4", fc="white",
+                          ec=COLORS["primary"], alpha=0.9))
+        fig.tight_layout()
+        return fig
+
+    @staticmethod
+    def heatmap_provincia_escenario(resultado, scenarioset):
+        """
+        Heatmap provincia × escenario: población afectada.
+        Columna NOMINAL = suma total por provincia (η=1).
+        Columnas w_k = población de municipios afectados en ese escenario.
+        """
+        sids_tab1 = ["w%d" % int(s.id) for s in scenarioset.scenarios]
+        afect = resultado.subgrafo.afectados_por_escenario
+        muni_map = {m.municipio_id: m for m in resultado.subgrafo.municipios_origen}
+
+        # Filtrar solo municipios de pestaña 1
+        sids_set = set(sids_tab1)
+        muni_tab1 = [
+            m for m in resultado.subgrafo.municipios_origen
+            if any(m.municipio_id in afect.get(sid, []) for sid in sids_set)
+        ]
+
+        # Provincias ordenadas por población total descendente
+        prov_pob = {}
+        for m in muni_tab1:
+            prov_pob[m.provincia] = prov_pob.get(m.provincia, 0) + m.poblacion
+        provincias = sorted(prov_pob, key=lambda p: -prov_pob[p])
+
+        if not provincias:
+            fig, ax = plt.subplots(figsize=(7.0, 3.0), dpi=110)
+            ax.text(0.5, 0.5, "Sin datos de provincia", ha="center", va="center")
+            return fig
+
+        # Columna NOMINAL: toda la población del municipio en el subgrafo
+        col_labels = ["NOM"] + sids_tab1
+        probs_sc = {"w%d" % int(s.id): s.probability for s in scenarioset.scenarios}
+
+        # Matriz filas=provincias, cols=escenarios (+nominal)
+        mat = np.zeros((len(provincias), len(col_labels)))
+        for pi, prov in enumerate(provincias):
+            munis_prov = [m for m in muni_tab1 if m.provincia == prov]
+            # Nominal
+            mat[pi, 0] = sum(m.poblacion for m in munis_prov)
+            # Por escenario
+            for ci, sid in enumerate(sids_tab1, 1):
+                afect_s = set(afect.get(sid, []))
+                mat[pi, ci] = sum(m.poblacion for m in munis_prov if m.municipio_id in afect_s)
+
+        # Figura
+        n_prov = len(provincias)
+        n_cols = len(col_labels)
+        fig_h = max(3.0, 0.45 * n_prov + 1.2)
+        fig, ax = plt.subplots(figsize=(7.0, fig_h), dpi=110)
+
+        # Colormap: verde institucional → blanco para 0
+        from matplotlib.colors import LinearSegmentedColormap
+        cmap_meep = LinearSegmentedColormap.from_list(
+            "meep", ["#FFFFFF", "#AED6F1", "#1A5C38"], N=256
+        )
+        # Normalizar por fila para comparar internamente
+        mat_norm = mat.copy()
+        row_max = mat.max(axis=1, keepdims=True)
+        row_max[row_max == 0] = 1
+        mat_norm = mat / row_max
+
+        im = ax.imshow(mat_norm, aspect="auto", cmap=cmap_meep,
+                       vmin=0, vmax=1, interpolation="nearest")
+
+        # Etiquetas de celda
+        for pi in range(n_prov):
+            for ci in range(n_cols):
+                val = mat[pi, ci]
+                if val == 0:
+                    txt = "—"
+                    color = "#AAAAAA"
+                elif val >= 1_000_000:
+                    txt = "%.1fM" % (val / 1_000_000)
+                    color = "white" if mat_norm[pi, ci] > 0.55 else "#1A3D2B"
+                elif val >= 1_000:
+                    txt = "%.0fk" % (val / 1_000)
+                    color = "white" if mat_norm[pi, ci] > 0.55 else "#1A3D2B"
+                else:
+                    txt = "%d" % val
+                    color = "white" if mat_norm[pi, ci] > 0.55 else "#1A3D2B"
+                ax.text(ci, pi, txt, ha="center", va="center",
+                        fontsize=7.5, fontweight="bold", color=color)
+
+        # Ejes
+        prov_labels = [p if len(p) <= 14 else p[:13] + "." for p in provincias]
+        ax.set_yticks(range(n_prov)); ax.set_yticklabels(prov_labels, fontsize=8)
+        col_hdrs = ["Nominal\n(η=1)"]
+        for sid in sids_tab1:
+            p = probs_sc.get(sid, 0)
+            col_hdrs.append("%s\nP=%.2f" % (sid, p))
+        ax.set_xticks(range(n_cols)); ax.set_xticklabels(col_hdrs, fontsize=7.5)
+        ax.xaxis.set_ticks_position("top"); ax.xaxis.set_label_position("top")
+        ax.axvline(0.5, color="#C8A84B", linewidth=2.0, linestyle="--")
+        ax.set_title("Población expuesta por provincia y escenario (hab.)",
+                     fontsize=9, fontweight="bold", color="#1A3D2B", pad=18)
+
+        # ── Leyenda térmica (colorbar) ─────────────────────────────────
+        import matplotlib.patches as mpatches
+        from matplotlib.colorbar import ColorbarBase
+        from matplotlib.colors import Normalize
+        # Colorbar lateral
+        cax = fig.add_axes([0.91, 0.15, 0.025, 0.65])
+        cb = ColorbarBase(cax, cmap=cmap_meep,
+                          norm=Normalize(vmin=0, vmax=1),
+                          orientation="vertical")
+        cb.set_label("Cobertura relativa por fila", fontsize=7, color="#1A3D2B")
+        cb.set_ticks([0, 0.25, 0.5, 0.75, 1.0])
+        cb.set_ticklabels(["0%", "25%", "50%", "75%", "100%"])
+        cb.ax.tick_params(labelsize=6.5)
+        # Nota explicativa debajo
+        nota = ("Intensidad = fracción de la pob. provincial afectada "
+                "respecto al máximo de la fila  |  — = sin afectación  "
+                "|  Línea dorada = límite nominal / estocástico")
+        fig.text(0.01, 0.01, nota, fontsize=6.5, color="#555555",
+                 va="bottom", style="italic")
+
+        fig.tight_layout(rect=[0, 0.04, 0.90, 1.0])
+        return fig
+
+
+    @staticmethod
+    def cluster_municipios_escenarios(resultado, scenarioset):
+        """
+        Analisis de clusters de municipios por escenario dominante.
+        Tres paneles:
+          Izq  : scatter geografico — municipios coloreados por escenario dominante,
+                 tamaño proporcional a poblacion, marcador de impacto nominal.
+          Sup-D: barras apiladas de poblacion total por cluster/escenario con P anotada.
+          Inf-D: tabla clasificacion top-5 municipios por cluster (sid dominante).
+        """
+        import matplotlib.gridspec as gridspec
+        import matplotlib.patches as mpatches
+
+        sids_tab1 = ["w%d" % int(s.id) for s in scenarioset.scenarios]
+        sids_set  = set(sids_tab1)
+        afect     = resultado.subgrafo.afectados_por_escenario
+        probs_sc  = {"w%d" % int(s.id): float(s.probability)
+                     for s in scenarioset.scenarios}
+        cats_sc   = {"w%d" % int(s.id): s.category
+                     for s in scenarioset.scenarios}
+
+        muni_tab1 = [
+            m for m in resultado.subgrafo.municipios_origen
+            if any(m.municipio_id in afect.get(sid, []) for sid in sids_set)
+        ]
+        if not muni_tab1:
+            fig, ax = plt.subplots(figsize=(12, 7), dpi=110)
+            ax.text(0.5, 0.5, "Sin datos", ha="center", va="center")
+            return fig
+
+        # Asignar cluster (escenario dominante) a cada municipio
+        muni_cluster = {}
+        muni_p_pond  = {}
+        for m in muni_tab1:
+            best_sid = None; best_p = -1.0; p_acc = 0.0
+            for sid in sids_tab1:
+                if m.municipio_id in afect.get(sid, []):
+                    p = probs_sc.get(sid, 0.0)
+                    p_acc += p
+                    if p > best_p:
+                        best_p = p; best_sid = sid
+            muni_cluster[m.municipio_id] = best_sid or sids_tab1[0]
+            muni_p_pond[m.municipio_id]  = min(1.0, p_acc)
+
+        PALETTE = ["#1A5C38","#C8A84B","#E74C3C","#2980B9",
+                   "#8E44AD","#16A085","#D35400","#1F3864"]
+        sid_color = {sid: PALETTE[i % len(PALETTE)] for i, sid in enumerate(sids_tab1)}
+
+        fig = plt.figure(figsize=(14, 8), dpi=110)
+        gs  = gridspec.GridSpec(2, 2, width_ratios=[1.5, 1],
+                                height_ratios=[1.1, 1],
+                                hspace=0.42, wspace=0.30)
+        ax_geo = fig.add_subplot(gs[:, 0])
+        ax_bar = fig.add_subplot(gs[0, 1])
+        ax_tbl = fig.add_subplot(gs[1, 1])
+        fig.patch.set_facecolor("#F8F9FA")
+        for ax in [ax_geo, ax_bar, ax_tbl]:
+            ax.set_facecolor("#FAFAFA")
+            for sp in ax.spines.values(): sp.set_color("#DEE2E6")
+
+        # ── Panel geo: scatter municipios ────────────────────────────
+        # Tamaño proporcional a log(poblacion), color = cluster
+        pob_max = max(m.poblacion for m in muni_tab1)
+        sizes   = [140 * (m.poblacion / pob_max) ** 0.55 for m in muni_tab1]
+        colors  = [sid_color[muni_cluster[m.municipio_id]] for m in muni_tab1]
+        alphas  = [0.55 + 0.45 * muni_p_pond[m.municipio_id] for m in muni_tab1]
+
+        for m, s, c, a in zip(muni_tab1, sizes, colors, alphas):
+            ax_geo.scatter(m.longitud, m.latitud, s=s, c=c, alpha=a,
+                           edgecolors="white", linewidths=0.6, zorder=3)
+
+        # Etiquetas top-8 municipios por poblacion
+        top8 = sorted(muni_tab1, key=lambda m: -m.poblacion)[:8]
+        for m in top8:
+            ax_geo.annotate(
+                m.nombre, (m.longitud, m.latitud),
+                textcoords="offset points", xytext=(4, 4),
+                fontsize=6.2, color="#2C3E50", fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.2", fc="white",
+                          ec=sid_color[muni_cluster[m.municipio_id]],
+                          alpha=0.85, linewidth=0.8)
+            )
+
+        # Nominal: punto de impacto real (impact_lat/lon del escenario dominante)
+        dom_sc = max(scenarioset.scenarios, key=lambda s: s.probability)
+        if dom_sc.impact_lat and dom_sc.impact_lon:
+            ax_geo.scatter(dom_sc.impact_lon, dom_sc.impact_lat,
+                           s=220, c="#FFFFFF", edgecolors="#C8A84B",
+                           linewidths=2.5, zorder=6, marker="*",
+                           label="Impacto nominal s*")
+
+        ax_geo.set_xlabel("Longitud", fontsize=8, color="#555")
+        ax_geo.set_ylabel("Latitud",  fontsize=8, color="#555")
+        ax_geo.tick_params(labelsize=7)
+        ax_geo.grid(True, linestyle="--", alpha=0.35, color="#CCC")
+        # Leyenda clusters
+        legend_handles = [
+            mpatches.Patch(
+                color=sid_color[sid],
+                label="%s  P=%.3f  Cat%d" % (
+                    sid, probs_sc.get(sid, 0), cats_sc.get(sid, 0))
+            )
+            for sid in sids_tab1
+        ]
+        legend_handles.append(
+            plt.scatter([], [], s=120, c="white",
+                        edgecolors="#C8A84B", linewidths=2,
+                        marker="*", label="Impacto nominal s*")
+        )
+        ax_geo.legend(handles=legend_handles, fontsize=7,
+                      loc="lower left", framealpha=0.92,
+                      title="Cluster / Escenario", title_fontsize=7.5)
+        ax_geo.set_title(
+            "Distribución geográfica de municipios por cluster de escenario",
+            fontsize=9, fontweight="bold", color="#1A3D2B", pad=8)
+
+        # Tamaño como leyenda (burbuja pequeña/mediana/grande)
+        for pob_ref, lbl in [(50_000,"50k"), (200_000,"200k"), (500_000,"500k")]:
+            s_ref = 140 * (pob_ref / pob_max) ** 0.55
+            ax_geo.scatter([], [], s=s_ref, c="#AAAAAA", alpha=0.6,
+                           edgecolors="white", label=lbl+" hab.")
+        ax_geo.legend(handles=legend_handles +
+                      [mpatches.Patch(color="#CCC", label="Tamaño ∝ poblacion")],
+                      fontsize=7, loc="lower left", framealpha=0.92,
+                      title="Cluster / Escenario", title_fontsize=7.5)
+
+        # ── Panel bar: población por cluster ─────────────────────────
+        cluster_pob = {sid: 0 for sid in sids_tab1}
+        cluster_cnt = {sid: 0 for sid in sids_tab1}
+        for m in muni_tab1:
+            sid = muni_cluster[m.municipio_id]
+            cluster_pob[sid] += m.poblacion
+            cluster_cnt[sid] += 1
+
+        sids_ord = sorted(sids_tab1, key=lambda s: -cluster_pob[s])
+        x_pos    = np.arange(len(sids_ord))
+        bars = ax_bar.bar(
+            x_pos,
+            [cluster_pob[s] / 1_000 for s in sids_ord],
+            color=[sid_color[s] for s in sids_ord],
+            edgecolor="white", linewidth=0.8, width=0.6
+        )
+        for bar, sid in zip(bars, sids_ord):
+            p = probs_sc.get(sid, 0)
+            n = cluster_cnt[sid]
+            ax_bar.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + max(cluster_pob.values()) / 1_000 * 0.02,
+                "P=%.2f\n%d mun." % (p, n),
+                ha="center", va="bottom", fontsize=7, fontweight="bold",
+                color="#2C3E50"
+            )
+        ax_bar.set_xticks(x_pos)
+        ax_bar.set_xticklabels(sids_ord, fontsize=8)
+        ax_bar.set_ylabel("Población (miles)", fontsize=8, color="#555")
+        ax_bar.set_title("Población por cluster de escenario",
+                         fontsize=8.5, fontweight="bold", color="#1A3D2B")
+        ax_bar.tick_params(labelsize=7)
+        ax_bar.grid(axis="y", linestyle="--", alpha=0.4)
+        ax_bar.spines["top"].set_visible(False)
+        ax_bar.spines["right"].set_visible(False)
+
+        # ── Panel tabla: top-4 municipios por cluster ─────────────────
+        ax_tbl.axis("off")
+        col_hdrs = ["Cluster", "Municipio", "Pob.", "P pond."]
+        rows_data = []
+        row_colors = []
+        for sid in sids_ord:
+            miembros = [m for m in muni_tab1 if muni_cluster[m.municipio_id] == sid]
+            top4 = sorted(miembros, key=lambda m: -m.poblacion)[:4]
+            for i, m in enumerate(top4):
+                lbl = sid if i == 0 else ""
+                rows_data.append([
+                    lbl,
+                    (m.nombre[:16] + "." if len(m.nombre) > 17 else m.nombre),
+                    "%dk" % (m.poblacion // 1_000),
+                    "%.3f" % muni_p_pond[m.municipio_id]
+                ])
+                bg = sid_color[sid] if i == 0 else "#FFFFFF"
+                # Alternar levemente filas internas
+                row_colors.append([bg, "#F8F9FA" if i % 2 else "#FFFFFF",
+                                   "#F8F9FA" if i % 2 else "#FFFFFF",
+                                   "#F8F9FA" if i % 2 else "#FFFFFF"])
+
+        tbl = ax_tbl.table(
+            cellText=rows_data,
+            colLabels=col_hdrs,
+            cellColours=row_colors,
+            cellLoc="center",
+            loc="upper center",
+            bbox=[0, 0, 1, 1]
+        )
+        tbl.auto_set_font_size(False)
+        tbl.set_fontsize(7)
+        for (r, c), cell in tbl.get_celld().items():
+            cell.set_edgecolor("#DEE2E6")
+            if r == 0:
+                cell.set_facecolor("#1A5C38")
+                cell.set_text_props(color="white", fontweight="bold")
+            # Color texto primera columna (etiqueta cluster)
+            if c == 0 and r > 0 and rows_data[r-1][0]:
+                cell.set_text_props(color="white", fontweight="bold")
+        ax_tbl.set_title("Top municipios por cluster de escenario",
+                         fontsize=8.5, fontweight="bold", color="#1A3D2B", pad=4)
+
+        # Título global
+        fig.suptitle(
+            "Análisis de clusters MEEP — %s (%d) | %dh | %d municipios afectados" % (
+                scenarioset.hurricane_name, scenarioset.hurricane_year,
+                scenarioset.horizon_hours, len(muni_tab1)),
+            fontsize=10.5, fontweight="bold", color="#1A3D2B", y=0.99
+        )
+        fig.tight_layout(rect=[0, 0, 1, 0.97])
+        return fig
+
+class PoblacionExpuestaTab(QWidget):
+    """Pestana 2: muestra el resultado del MEEP tras un analisis de Tab 1."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.resultado = None
+        self.scenarioset = None
+        self._init_ui()
+
+    def _init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8); layout.setSpacing(6)
+
+        # Banda superior: resumen del subgrafo
+        self.lbl_resumen = QLabel(
+            "<i>Genere escenarios en la pestana 'Analisis Historico' "
+            "para activar el modulo MEEP "
+            "(Seccion 3.3.6: regionalizacion dinamica y exposicion poblacional).</i>"
+        )
+        self.lbl_resumen.setWordWrap(True)
+        self.lbl_resumen.setStyleSheet(
+            "background:#F8F9FA;border:1px solid #BDC3C7;border-radius:6px;"
+            "padding:10px;font-size:11px;color:#2C3E50;"
+        )
+        layout.addWidget(self.lbl_resumen)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # ── BLOQUE IZQUIERDO: tablas ──────────────────────────────────────
+        left = QWidget(); left_l = QVBoxLayout(left)
+        left_l.setContentsMargins(0, 0, 0, 0); left_l.setSpacing(6)
+
+        # tbl_muni: widget oculto, solo para almacenar datos del popup
+        self.tbl_muni = QTableWidget(); self.tbl_muni.setColumnCount(5)
+        self.tbl_muni.setHorizontalHeaderLabels(
+            ["Municipio", "Provincia", "Poblacion", "Afectado en", "P ponderada"])
+        self.tbl_muni.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+        self.tbl_muni.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch)
+        self.tbl_muni.setAlternatingRowColors(True)
+        self.tbl_muni.setVisible(False)  # no se muestra, solo almacena datos
+
+        gb_dem = QGroupBox("Demanda: Nominal vs. Escenarios (top 10 municipios)")
+        gbd_l = QVBoxLayout(gb_dem)
+        self.tbl_dem = QTableWidget(); self.tbl_dem.setColumnCount(7)
+        self.tbl_dem.setHorizontalHeaderLabels(
+            ["Municipio", "Pob.", "f_nom (fam)", "f_nom (pers)",
+             "Esc. dom (fam)", "Esc. dom (pers)", "Δ nominal"])
+        self.tbl_dem.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+        self.tbl_dem.setAlternatingRowColors(True)
+        gbd_l.addWidget(self.tbl_dem)
+        left_l.addWidget(gb_dem, 1)
+        splitter.addWidget(left)
+
+        # ── BLOQUE DERECHO: resumen + validación + botones gráficos ──────
+        right = QWidget(); right_l = QVBoxLayout(right)
+        right_l.setContentsMargins(0, 0, 0, 0); right_l.setSpacing(6)
+
+        # Tabla resumen por provincia
+        # tbl_prov: widget oculto, datos accesibles desde popup
+        self.tbl_prov = QTableWidget(); self.tbl_prov.setColumnCount(4)
+        self.tbl_prov.setHorizontalHeaderLabels(
+            ["Provincia", "Municipios", "Pob. expuesta", "Esc. involucrados"])
+        self.tbl_prov.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+        self.tbl_prov.setAlternatingRowColors(True)
+        self.tbl_prov.setVisible(False)
+
+        # Validación MEEP
+        self.lbl_validacion = QLabel("")
+        self.lbl_validacion.setWordWrap(True)
+        self.lbl_validacion.setStyleSheet(
+            "background:#F0F4F8;padding:8px;border-radius:4px;"
+            "font-family:monospace;font-size:10px;color:#2C3E50;"
+        )
+        self.lbl_validacion.setMaximumHeight(115)
+        right_l.addWidget(self.lbl_validacion)
+
+        # Botones para abrir gráficos en popup
+        BTN_CHART_STYLE = (
+            "QPushButton{background:#1A5C38;color:white;font-weight:bold;"
+            "border-radius:6px;padding:7px 14px;font-size:10px;}"
+            "QPushButton:hover{background:#25844F;}"
+            "QPushButton:disabled{background:#BDC3C7;color:#7F8C8D;}"
+        )
+        gb_charts = QGroupBox("Visualizaciones")
+        gbc_l = QVBoxLayout(gb_charts)
+        gbc_l.setSpacing(6)
+        self.btn_popup_cadena = QPushButton("📈  Ver cadena Nominal → Escenarios")
+        self.btn_popup_cadena.setStyleSheet(BTN_CHART_STYLE)
+        self.btn_popup_cadena.clicked.connect(self._popup_cadena)
+        self.btn_popup_cadena.setEnabled(False)
+        gbc_l.addWidget(self.btn_popup_cadena)
+        self.btn_popup_heat = QPushButton("🗺  Ver heatmap Provincia × Escenario")
+        self.btn_popup_heat.setStyleSheet(BTN_CHART_STYLE)
+        self.btn_popup_heat.clicked.connect(self._popup_heatmap)
+        self.btn_popup_heat.setEnabled(False)
+        gbc_l.addWidget(self.btn_popup_heat)
+        self.btn_popup_tabla = QPushButton("📋  Ver tabla completa de municipios")
+        self.btn_popup_tabla.setStyleSheet(BTN_CHART_STYLE)
+        self.btn_popup_tabla.clicked.connect(
+            lambda: self._abrir_popup_tabla(
+                self.tbl_muni, "Municipios del subgrafo G_H — tabla completa"))
+        self.btn_popup_tabla.setEnabled(False)
+        gbc_l.addWidget(self.btn_popup_tabla)
+        self.btn_popup_prov = QPushButton("🏙  Ver resumen por provincia")
+        self.btn_popup_prov.setStyleSheet(BTN_CHART_STYLE)
+        self.btn_popup_prov.clicked.connect(
+            lambda: self._abrir_popup_tabla(
+                self.tbl_prov, "Resumen por provincia"))
+        self.btn_popup_prov.setEnabled(False)
+        gbc_l.addWidget(self.btn_popup_prov)
+        self.btn_popup_cluster = QPushButton("🔬  Ver análisis de clusters")
+        self.btn_popup_cluster.setStyleSheet(BTN_CHART_STYLE)
+        self.btn_popup_cluster.clicked.connect(self._popup_cluster)
+        self.btn_popup_cluster.setEnabled(False)
+        gbc_l.addWidget(self.btn_popup_cluster)
+        right_l.addWidget(gb_charts)
+
+        splitter.addWidget(right)
+        splitter.setSizes([560, 480])
+        layout.addWidget(splitter, 1)
+
+        # ── FILA INFERIOR: botones exportar ──────────────────────────────
+        btn_bot = QHBoxLayout()
+        self.btn_meep_json = QPushButton("Exportar paquete MEEP (JSON)")
+        self.btn_meep_json.setObjectName("btnSuccess")
+        self.btn_meep_json.clicked.connect(self._export_json)
+        self.btn_meep_json.setEnabled(False)
+        btn_bot.addWidget(self.btn_meep_json)
+        self.btn_meep_csv = QPushButton("Exportar f_{h,i}^s (CSV)")
+        self.btn_meep_csv.setObjectName("btnWarning")
+        self.btn_meep_csv.clicked.connect(self._export_csv)
+        self.btn_meep_csv.setEnabled(False)
+        btn_bot.addWidget(self.btn_meep_csv)
+        self.btn_meep_xlsx = QPushButton("📊  Exportar informe MEEP (XLSX)")
+        self.btn_meep_xlsx.setStyleSheet(
+            "background:#C8A84B;color:#1A3D2B;font-weight:bold;"
+            "border-radius:6px;padding:6px 14px;"
+        )
+        self.btn_meep_xlsx.clicked.connect(self._export_xlsx)
+        self.btn_meep_xlsx.setEnabled(False)
+        btn_bot.addWidget(self.btn_meep_xlsx)
+        btn_bot.addStretch()
+        layout.addLayout(btn_bot)
+
+    def actualizar(self, resultado, scenarioset):
+        self._fig_cadena  = None
+        self._fig_heat    = None
+        self._fig_cluster = None
+        self.resultado = resultado
+        self.scenarioset = scenarioset
+        if resultado is None:
+            self.lbl_resumen.setText(
+                "<b style='color:#E74C3C;'>MEEP no disponible.</b> "
+                "Verifique que cuba_municipios.csv y MEEPModule.py "
+                "esten en el directorio del modulo."
+            )
+            return
+        md = resultado.metadatos
+        self._n_muni_tab1 = 0
+        self._n_muni_gh = md["n_municipios_subgrafo"]
+        self._llenar_tabla_muni()
+        # Actualizar encabezado con conteo real de municipios de pestaña 1
+        provincias_tab1 = sorted(set(
+            self.tbl_muni.item(i, 1).text()
+            for i in range(self.tbl_muni.rowCount())
+            if self.tbl_muni.item(i, 1)
+        ))
+        pob_tab1 = sum(
+            int(self.tbl_muni.item(i, 2).text().replace(",", "").replace(".", ""))
+            for i in range(self.tbl_muni.rowCount())
+            if self.tbl_muni.item(i, 2)
+        )
+        self.lbl_resumen.setText(
+            "<b>Subgrafo regional G_H</b> (Ec. 3.29 - Algoritmo VI). "
+            "Municipios afectados (pestaña 1): <b>%d</b> de %d en G_H | "
+            "Población expuesta: <b>%s</b> hab. | "
+            "Escenario dominante: <b>%s</b><br>"
+            "Provincias involucradas: <i>%s</i>" % (
+                self._n_muni_tab1,
+                self._n_muni_gh,
+                f"{pob_tab1:,}",
+                md["escenario_dominante"],
+                ", ".join(provincias_tab1) if provincias_tab1 else ", ".join(md["provincias_involucradas"])
+            )
+        )
+        self._llenar_tabla_dem()
+        self._llenar_tabla_prov()
+        self._dibujar_grafico()
+        self._dibujar_heatmap()
+        self._dibujar_cluster()
+        self._llenar_validacion()
+        self.btn_meep_json.setEnabled(True)
+        self.btn_meep_csv.setEnabled(True)
+        self.btn_meep_xlsx.setEnabled(True)
+        self.btn_popup_cadena.setEnabled(True)
+        self.btn_popup_heat.setEnabled(True)
+        self.btn_popup_tabla.setEnabled(True)
+        self.btn_popup_prov.setEnabled(True)
+        self.btn_popup_cluster.setEnabled(True)
+
+    def _llenar_tabla_muni(self):
+        r = self.resultado; ss = self.scenarioset
+        municipios = r.subgrafo.municipios_origen
+        afect = r.subgrafo.afectados_por_escenario
+        # Solo escenarios efectivamente mostrados en pestaña 1
+        sids_tab1 = {"w%d" % int(s.id) for s in ss.scenarios}
+        prob_s = {"w%d" % int(s.id): float(s.probability) for s in ss.scenarios}
+        muni_prob = {}; muni_esc = {}
+        for m in municipios:
+            p_acc = 0.0; lst = []
+            for sid, mlist in afect.items():
+                if sid not in sids_tab1:
+                    continue  # ignorar escenarios fuera de pestaña 1
+                if m.municipio_id in mlist:
+                    p_acc += prob_s.get(sid, 0.0)
+                    lst.append(sid)
+            muni_prob[m.municipio_id] = min(1.0, p_acc)
+            muni_esc[m.municipio_id] = lst
+
+        # Tabla: SOLO municipios afectados por al menos un escenario de pestaña 1
+        muni_tab1 = [m for m in municipios if len(muni_esc[m.municipio_id]) > 0]
+        muni_ord = sorted(muni_tab1, key=lambda m: -m.poblacion)
+
+        self.tbl_muni.setRowCount(len(muni_ord))
+        for i, m in enumerate(muni_ord):
+            self.tbl_muni.setItem(i, 0, QTableWidgetItem(m.nombre))
+            self.tbl_muni.setItem(i, 1, QTableWidgetItem(m.provincia))
+            it_pop = QTableWidgetItem(f"{m.poblacion:,}")
+            it_pop.setTextAlignment(Qt.AlignmentFlag.AlignRight |
+                                    Qt.AlignmentFlag.AlignVCenter)
+            self.tbl_muni.setItem(i, 2, it_pop)
+            self.tbl_muni.setItem(i, 3,
+                QTableWidgetItem(", ".join(muni_esc[m.municipio_id])))
+            p = muni_prob[m.municipio_id]
+            it_p = QTableWidgetItem("%.3f" % p)
+            it_p.setTextAlignment(Qt.AlignmentFlag.AlignRight |
+                                  Qt.AlignmentFlag.AlignVCenter)
+            r_c = 255; g_c = int(255 * (1 - 0.6 * p)); b_c = int(255 * (1 - 0.8 * p))
+            it_p.setBackground(QColor(r_c, g_c, b_c))
+            self.tbl_muni.setItem(i, 4, it_p)
+        self.tbl_muni.resizeColumnsToContents()
+        self.tbl_muni.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+        # Guardar conteo para el encabezado
+        self._n_muni_tab1 = len(muni_ord)
+        self._n_muni_gh = len(municipios)
+
+    def _llenar_tabla_dem(self):
+        r = self.resultado; s_star = r.escenario_dominante
+        sids_tab1 = {"w%d" % int(s.id) for s in self.scenarioset.scenarios}
+        afect = r.subgrafo.afectados_por_escenario
+        # Solo municipios afectados por al menos un escenario de pestaña 1
+        muni_filtrados = [
+            m for m in r.subgrafo.municipios_origen
+            if any(m.municipio_id in afect.get(sid, []) for sid in sids_tab1)
+        ]
+        muni_top = sorted(muni_filtrados, key=lambda m: -m.poblacion)[:10]
+        self.tbl_dem.setRowCount(len(muni_top))
+        for i, m in enumerate(muni_top):
+            mid = m.municipio_id
+            f_nom = sum(r.demanda_nominal[(h, mid)] for h in H_SIZES)
+            p_nom = sum(h * r.demanda_nominal[(h, mid)] for h in H_SIZES)
+            f_dom = sum(r.demanda_estocastica.get((s_star, h, mid), 0)
+                        for h in H_SIZES)
+            p_dom = sum(h * r.demanda_estocastica.get((s_star, h, mid), 0)
+                        for h in H_SIZES)
+            delta = (((p_dom - p_nom) / p_nom) * 100) if p_nom > 0 else 0
+            # Marcar con ★ si está en el escenario dominante (caso nominal)
+            es_dominante = mid in afect.get(s_star, [])
+            it_nombre = QTableWidgetItem(
+                ("★ " + m.nombre) if es_dominante else m.nombre
+            )
+            if es_dominante:
+                it_nombre.setForeground(QColor("#1A5C38"))
+                it_nombre.setToolTip(
+                    "Afectado por escenario dominante %s — aparece en caso nominal (η=1)" % s_star
+                )
+            self.tbl_dem.setItem(i, 0, it_nombre)
+            for col, val in [(1, m.poblacion), (2, f_nom), (3, p_nom),
+                             (4, f_dom), (5, p_dom)]:
+                it = QTableWidgetItem(f"{val:,}")
+                it.setTextAlignment(Qt.AlignmentFlag.AlignRight |
+                                    Qt.AlignmentFlag.AlignVCenter)
+                self.tbl_dem.setItem(i, col, it)
+            it_d = QTableWidgetItem("%+.1f%%" % delta)
+            it_d.setTextAlignment(Qt.AlignmentFlag.AlignRight |
+                                  Qt.AlignmentFlag.AlignVCenter)
+            if delta < -5:   it_d.setBackground(QColor("#D5F5E3"))
+            elif delta > 5:  it_d.setBackground(QColor("#FADBD8"))
+            self.tbl_dem.setItem(i, 6, it_d)
+        self.tbl_dem.resizeColumnsToContents()
+        self.tbl_dem.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+
+    def _llenar_tabla_prov(self):
+        """Tabla resumen por provincia: municipios, población, escenarios involucrados."""
+        r = self.resultado; ss = self.scenarioset
+        sids_tab1 = ["w%d" % int(s.id) for s in ss.scenarios]
+        sids_set  = set(sids_tab1)
+        afect     = r.subgrafo.afectados_por_escenario
+        muni_tab1 = [
+            m for m in r.subgrafo.municipios_origen
+            if any(m.municipio_id in afect.get(sid, []) for sid in sids_set)
+        ]
+        # Agrupar por provincia
+        prov_data = {}
+        for m in muni_tab1:
+            p = m.provincia
+            if p not in prov_data:
+                prov_data[p] = {"n": 0, "pob": 0, "esc": set()}
+            prov_data[p]["n"]   += 1
+            prov_data[p]["pob"] += m.poblacion
+            for sid in sids_tab1:
+                if m.municipio_id in afect.get(sid, []):
+                    prov_data[p]["esc"].add(sid)
+        provincias = sorted(prov_data, key=lambda p: -prov_data[p]["pob"])
+        self.tbl_prov.setRowCount(len(provincias))
+        for i, prov in enumerate(provincias):
+            d = prov_data[prov]
+            self.tbl_prov.setItem(i, 0, QTableWidgetItem(prov))
+            it_n = QTableWidgetItem(str(d["n"]))
+            it_n.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.tbl_prov.setItem(i, 1, it_n)
+            it_p = QTableWidgetItem(f"{d['pob']:,}")
+            it_p.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.tbl_prov.setItem(i, 2, it_p)
+            esc_txt = ", ".join(sorted(d["esc"]))
+            self.tbl_prov.setItem(i, 3, QTableWidgetItem(esc_txt))
+            # Color por cantidad de escenarios involucrados
+            n_esc = len(d["esc"])
+            if n_esc >= 3:
+                clr = QColor("#FADBD8")
+            elif n_esc == 2:
+                clr = QColor("#FDEBD0")
+            elif n_esc == 1:
+                clr = QColor("#D5F5E3")
+            else:
+                clr = QColor("#FFFFFF")
+            for col in range(4):
+                it = self.tbl_prov.item(i, col)
+                if it: it.setBackground(clr)
+        self.tbl_prov.resizeColumnsToContents()
+        self.tbl_prov.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+
+    def _popup_cadena(self):
+        fig = getattr(self, "_fig_cadena", None)
+        if fig is None:
+            try:
+                fig = ChartsMEEP.cadena_nominal_escenarios(self.resultado, self.scenarioset)
+            except Exception as e:
+                QMessageBox.warning(self, "Error", str(e)); return
+        self._abrir_popup(fig, "Cadena Nominal → Escenarios → Población")
+
+    def _popup_heatmap(self):
+        fig = getattr(self, "_fig_heat", None)
+        if fig is None:
+            try:
+                fig = ChartsMEEP.heatmap_provincia_escenario(self.resultado, self.scenarioset)
+            except Exception as e:
+                QMessageBox.warning(self, "Error", str(e)); return
+        self._abrir_popup(fig, "Población Expuesta por Provincia y Escenario")
+
+    def _abrir_popup(self, fig, titulo):
+        """Muestra una figura matplotlib en un QDialog al 80% de pantalla."""
+        import io
+        from PyQt6.QtGui import QPixmap
+        from PyQt6.QtCore import Qt as _Qt
+        screen = QApplication.primaryScreen().availableGeometry()
+        w = int(screen.width()  * 0.80)
+        h = int(screen.height() * 0.80)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white")
+        buf.seek(0)
+        pixmap = QPixmap()
+        pixmap.loadFromData(buf.read())
+        buf.close()
+        dlg = QDialog(self)
+        dlg.setWindowTitle(titulo)
+        dlg.resize(w, h)
+        dlg.setStyleSheet("background:#FFFFFF;")
+        vl = QVBoxLayout(dlg)
+        vl.setContentsMargins(12, 12, 12, 12); vl.setSpacing(8)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("border:none;")
+        lbl_img = QLabel()
+        lbl_img.setAlignment(_Qt.AlignmentFlag.AlignCenter)
+        lbl_img.setPixmap(pixmap.scaled(
+            w - 40, h - 80,
+            _Qt.AspectRatioMode.KeepAspectRatio,
+            _Qt.TransformationMode.SmoothTransformation
+        ))
+        scroll.setWidget(lbl_img)
+        vl.addWidget(scroll, 1)
+        # Fila botones
+        row = QHBoxLayout()
+        btn_pdf = QPushButton("⬇  Exportar PDF")
+        btn_pdf.setStyleSheet(
+            "background:#1F3864;color:white;font-weight:bold;"
+            "border-radius:5px;padding:5px 12px;"
+        )
+        def _save_pdf():
+            path, _ = QFileDialog.getSaveFileName(
+                dlg, "Exportar PDF", titulo.replace(" ", "_") + ".pdf",
+                "PDF Files (*.pdf)")
+            if path:
+                fig.savefig(path, format="pdf", bbox_inches="tight", facecolor="white")
+                QMessageBox.information(dlg, "OK", "PDF guardado:\n%s" % path)
+        btn_pdf.clicked.connect(_save_pdf)
+        row.addWidget(btn_pdf)
+        row.addStretch()
+        btn_close = QPushButton("Cerrar")
+        btn_close.setFixedWidth(110)
+        btn_close.setStyleSheet(
+            "background:#1A5C38;color:white;font-weight:bold;"
+            "border-radius:5px;padding:5px;"
+        )
+        btn_close.clicked.connect(dlg.accept)
+        row.addWidget(btn_close)
+        vl.addLayout(row)
+        dlg.exec()
+
+    def _abrir_popup_tabla(self, tbl_src, titulo):
+        """Muestra cualquier QTableWidget en un QDialog al 80% de pantalla."""
+        screen = QApplication.primaryScreen().availableGeometry()
+        w = int(screen.width()  * 0.80)
+        h = int(screen.height() * 0.80)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(titulo)
+        dlg.resize(w, h)
+        vl = QVBoxLayout(dlg)
+        vl.setContentsMargins(12, 12, 12, 12); vl.setSpacing(8)
+        popup_tbl = QTableWidget()
+        popup_tbl.setColumnCount(tbl_src.columnCount())
+        hdrs = [tbl_src.horizontalHeaderItem(c).text()
+                for c in range(tbl_src.columnCount())]
+        popup_tbl.setHorizontalHeaderLabels(hdrs)
+        popup_tbl.setRowCount(tbl_src.rowCount())
+        popup_tbl.setAlternatingRowColors(True)
+        popup_tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for c in range(tbl_src.columnCount()):
+            popup_tbl.horizontalHeader().setSectionResizeMode(
+                c, QHeaderView.ResizeMode.Stretch)
+        for r in range(tbl_src.rowCount()):
+            for c in range(tbl_src.columnCount()):
+                src = tbl_src.item(r, c)
+                if src:
+                    it = QTableWidgetItem(src.text())
+                    it.setTextAlignment(src.textAlignment())
+                    it.setBackground(src.background())
+                    it.setForeground(src.foreground())
+                    popup_tbl.setItem(r, c, it)
+        vl.addWidget(popup_tbl, 1)
+        lbl = QLabel("Total: %d filas" % tbl_src.rowCount())
+        lbl.setStyleSheet("font-size:10px;color:#7F8C8D;padding:4px;")
+        vl.addWidget(lbl)
+        # Fila botones
+        row = QHBoxLayout()
+        if EXCEL_OK:
+            btn_xlsx = QPushButton("⬇  Exportar XLSX")
+            btn_xlsx.setStyleSheet(
+                "background:#1F3864;color:white;font-weight:bold;"
+                "border-radius:5px;padding:5px 12px;"
+            )
+            # Captura explícita de objetos en variables locales inmutables
+            _t   = popup_tbl
+            _h   = list(hdrs)
+            _ttl = str(titulo)
+            _d   = dlg
+            btn_xlsx.clicked.connect(
+                lambda checked=False, t=_t, h=_h, ttl=_ttl, d=_d:
+                    self._exportar_tabla_xlsx(t, h, ttl, d)
+            )
+            row.addWidget(btn_xlsx)
+        row.addStretch()
+        btn_close = QPushButton("Cerrar")
+        btn_close.setFixedWidth(110)
+        btn_close.setStyleSheet(
+            "background:#1A5C38;color:white;font-weight:bold;"
+            "border-radius:5px;padding:5px;"
+        )
+        btn_close.clicked.connect(dlg.accept)
+        row.addWidget(btn_close)
+        vl.addLayout(row)
+        dlg.exec()
+
+    def _exportar_tabla_xlsx(self, tbl, hdrs, titulo, parent):
+        """Exporta un QTableWidget a XLSX. Método propio para evitar closures."""
+        if not EXCEL_OK:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            parent, "Exportar XLSX",
+            titulo.replace(" ", "_") + ".xlsx",
+            "Excel Files (*.xlsx)")
+        if not path:
+            return
+        try:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = titulo[:30]
+            hfont = XlFont(bold=True, color="FFFFFF", size=10)
+            hfill = PatternFill("solid", fgColor="1A5C38")
+            for ci, hdr in enumerate(hdrs, 1):
+                cell = ws.cell(row=1, column=ci, value=hdr)
+                cell.font = hfont; cell.fill = hfill
+                cell.alignment = Alignment(horizontal="center")
+                ws.column_dimensions[get_column_letter(ci)].width = max(14, len(str(hdr))+3)
+            for ri in range(tbl.rowCount()):
+                for ci in range(tbl.columnCount()):
+                    it = tbl.item(ri, ci)
+                    ws.cell(row=ri+2, column=ci+1,
+                            value=it.text() if it else "")
+            wb.save(path)
+            QMessageBox.information(parent, "OK", "XLSX guardado:\n%s" % path)
+        except Exception as e:
+            QMessageBox.warning(parent, "Error al exportar XLSX:\n%s" % str(e))
+
+
+    def _dibujar_grafico(self):
+        try:
+            self._fig_cadena = ChartsMEEP.cadena_nominal_escenarios(
+                self.resultado, self.scenarioset)
+        except Exception as e:
+            self._fig_cadena = None
+            self.lbl_validacion.setText("Error al preparar grafico cadena: %s" % str(e))
+
+    def _dibujar_heatmap(self):
+        try:
+            self._fig_heat = ChartsMEEP.heatmap_provincia_escenario(
+                self.resultado, self.scenarioset)
+        except Exception as e:
+            self._fig_heat = None
+            self.lbl_validacion.setText("Error al preparar heatmap: %s" % str(e))
+
+    def _dibujar_cluster(self):
+        try:
+            self._fig_cluster = ChartsMEEP.cluster_municipios_escenarios(
+                self.resultado, self.scenarioset)
+        except Exception as e:
+            self._fig_cluster = None
+            self.lbl_validacion.setText("Error al preparar cluster: %s" % str(e))
+
+    def _popup_cluster(self):
+        fig = getattr(self, "_fig_cluster", None)
+        if fig is None:
+            try:
+                fig = ChartsMEEP.cluster_municipios_escenarios(
+                    self.resultado, self.scenarioset)
+            except Exception as e:
+                QMessageBox.warning(self, "Error", str(e)); return
+        self._abrir_popup(fig, "Análisis de Clusters MEEP — Municipios por Escenario")
+
+    def _export_xlsx(self):
+        if self.resultado is None or not EXCEL_OK: return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar informe MEEP",
+            "MEEP_informe.xlsx", "Excel Files (*.xlsx)")
+        if not path: return
+        try:
+            r = self.resultado; ss = self.scenarioset
+            sids_tab1 = ["w%d" % int(s.id) for s in ss.scenarios]
+            sids_set  = set(sids_tab1)
+            afect     = r.subgrafo.afectados_por_escenario
+            muni_tab1 = [
+                m for m in r.subgrafo.municipios_origen
+                if any(m.municipio_id in afect.get(sid, []) for sid in sids_set)
+            ]
+            probs_sc = {"w%d" % int(s.id): s.probability for s in ss.scenarios}
+
+            wb = openpyxl.Workbook()
+            # ---- estilos ----
+            H_FONT  = XlFont(bold=True, color="FFFFFF", size=10)
+            H_FILL  = PatternFill("solid", fgColor="1A5C38")
+            H2_FILL = PatternFill("solid", fgColor="C8A84B")
+            H2_FONT = XlFont(bold=True, color="1A3D2B", size=10)
+            C_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            R_ALIGN = Alignment(horizontal="right",  vertical="center")
+            BRD = Border(left=Side("thin"), right=Side("thin"),
+                         top=Side("thin"),  bottom=Side("thin"))
+            def hdr(ws, headers, row=1, fill=H_FILL, font=H_FONT):
+                for c, h in enumerate(headers, 1):
+                    cell = ws.cell(row=row, column=c, value=h)
+                    cell.font = font; cell.fill = fill
+                    cell.alignment = C_ALIGN; cell.border = BRD
+                    ws.column_dimensions[get_column_letter(c)].width = max(14, len(str(h))+3)
+            def dat(ws, row, col, val, align=R_ALIGN):
+                cell = ws.cell(row=row, column=col, value=val)
+                cell.alignment = align; cell.border = BRD
+                return cell
+
+            # =============================================
+            # Hoja 1: Municipios afectados por escenario
+            # =============================================
+            ws1 = wb.active; ws1.title = "Municipios"
+            hdr(ws1, ["Municipio", "Provincia", "Población", "Afectado en", "P ponderada"])
+            muni_ord = sorted(muni_tab1, key=lambda m: -m.poblacion)
+            for i, m in enumerate(muni_ord, 2):
+                escens = [sid for sid in sids_tab1 if m.municipio_id in afect.get(sid, [])]
+                p_acc = min(1.0, sum(probs_sc.get(sid, 0) for sid in escens))
+                dat(ws1, i, 1, m.nombre,     Alignment(horizontal="left"))
+                dat(ws1, i, 2, m.provincia,  Alignment(horizontal="left"))
+                dat(ws1, i, 3, m.poblacion)
+                dat(ws1, i, 4, ", ".join(escens), Alignment(horizontal="left"))
+                cell = dat(ws1, i, 5, round(p_acc, 4))
+                if p_acc > 0.5:
+                    cell.fill = PatternFill("solid", fgColor="FF6B6B")
+                elif p_acc > 0.2:
+                    cell.fill = PatternFill("solid", fgColor="FFD166")
+
+            # =============================================
+            # Hoja 2: Demanda Nominal vs Escenarios
+            # =============================================
+            ws2 = wb.create_sheet("Demanda")
+            hdrs2 = ["Municipio", "Provincia", "Población",
+                     "f^0 fam (nom)", "f^0 pers (nom)"]
+            for sid in sids_tab1:
+                hdrs2 += ["%s fam" % sid, "%s pers" % sid, "Δ%% vs nom (%s)" % sid]
+            hdr(ws2, hdrs2)
+            s_star = r.escenario_dominante
+            for i, m in enumerate(muni_ord, 2):
+                mid = m.municipio_id
+                f_nom = sum(r.demanda_nominal[(h, mid)] for h in H_SIZES)
+                p_nom = sum(h * r.demanda_nominal[(h, mid)] for h in H_SIZES)
+                dat(ws2, i, 1, m.nombre,    Alignment(horizontal="left"))
+                dat(ws2, i, 2, m.provincia, Alignment(horizontal="left"))
+                dat(ws2, i, 3, m.poblacion)
+                dat(ws2, i, 4, f_nom); dat(ws2, i, 5, p_nom)
+                col = 6
+                for sid in sids_tab1:
+                    f_s = sum(r.demanda_estocastica.get((sid, h, mid), 0) for h in H_SIZES)
+                    p_s = sum(h * r.demanda_estocastica.get((sid, h, mid), 0) for h in H_SIZES)
+                    delta = round(((p_s - p_nom) / p_nom * 100), 1) if p_nom > 0 else 0
+                    dat(ws2, i, col, f_s); dat(ws2, i, col+1, p_s)
+                    cell = dat(ws2, i, col+2, delta)
+                    if delta < -5:  cell.fill = PatternFill("solid", fgColor="D5F5E3")
+                    elif delta > 5: cell.fill = PatternFill("solid", fgColor="FADBD8")
+                    col += 3
+
+            # =============================================
+            # Hoja 3: Heatmap provincia × escenario
+            # =============================================
+            ws3 = wb.create_sheet("Provincia x Escenario")
+            prov_pob = {}
+            for m in muni_tab1:
+                prov_pob[m.provincia] = prov_pob.get(m.provincia, 0) + m.poblacion
+            provincias = sorted(prov_pob, key=lambda p: -prov_pob[p])
+            hdrs3 = ["Provincia", "Pob. total"] + ["NOM (η=1)"] + \
+                    ["%s (P=%.3f)" % (sid, probs_sc.get(sid, 0)) for sid in sids_tab1]
+            hdr(ws3, hdrs3, fill=H2_FILL, font=H2_FONT)
+            for i, prov in enumerate(provincias, 2):
+                munis_p = [m for m in muni_tab1 if m.provincia == prov]
+                pob_t   = sum(m.poblacion for m in munis_p)
+                dat(ws3, i, 1, prov, Alignment(horizontal="left"))
+                dat(ws3, i, 2, pob_t)
+                dat(ws3, i, 3, pob_t)  # nominal = toda la provincia
+                for ci, sid in enumerate(sids_tab1, 4):
+                    afect_s = set(afect.get(sid, []))
+                    pob_s   = sum(m.poblacion for m in munis_p if m.municipio_id in afect_s)
+                    cell = dat(ws3, i, ci, pob_s)
+                    ratio = pob_s / pob_t if pob_t > 0 else 0
+                    if ratio > 0.7:   cell.fill = PatternFill("solid", fgColor="1A5C38"); cell.font = XlFont(color="FFFFFF", bold=True)
+                    elif ratio > 0.4: cell.fill = PatternFill("solid", fgColor="AED6F1")
+                    elif ratio > 0.1: cell.fill = PatternFill("solid", fgColor="D5F5E3")
+
+            # =============================================
+            # Hoja 4: Resumen MEEP
+            # =============================================
+            ws4 = wb.create_sheet("Resumen MEEP")
+            meta = [
+                ("Algoritmo", "VI — MEEP (Sección 3.3.6)"),
+                ("Huracán", "%s (%d)" % (ss.hurricane_name, ss.hurricane_year)),
+                ("Región", ss.target_region.value),
+                ("Horizontes", "%dh" % ss.horizon_hours),
+                ("Escenarios (pestaña 1)", ", ".join(sids_tab1)),
+                ("Escenario dominante s*", r.escenario_dominante),
+                ("Municipios G_H total", r.metadatos["n_municipios_subgrafo"]),
+                ("Municipios pestaña 1", len(muni_tab1)),
+                ("Población expuesta", sum(m.poblacion for m in muni_tab1)),
+                ("Demanda nominal f^0 (η=1)", sum(
+                    h * r.demanda_nominal[(h, m.municipio_id)]
+                    for h in H_SIZES for m in muni_tab1)),
+                ("Sum_h pi_h", round(sum(PI_H.values()), 6)),
+            ]
+            hdr(ws4, ["Parámetro", "Valor"])
+            for i, (k, v) in enumerate(meta, 2):
+                dat(ws4, i, 1, k, Alignment(horizontal="left"))
+                dat(ws4, i, 2, str(v), Alignment(horizontal="left"))
+
+            wb.save(path)
+            QMessageBox.information(self, "Exportación exitosa",
+                "Informe MEEP guardado:\n%s\n\n"
+                "Hojas: Municipios · Demanda · Provincia×Escenario · Resumen MEEP" % path)
+        except Exception as e:
+            QMessageBox.warning(self, "Error", "No se pudo exportar XLSX:\n%s" % str(e))
+
+    def _llenar_validacion(self):
+        r = self.resultado; md = r.metadatos
+        p_recup = 0
+        for h in H_SIZES:
+            for m in r.subgrafo.municipios_origen:
+                p_recup += h * r.demanda_nominal[(h, m.municipio_id)]
+        # Escenario dominante de la pestaña 1
+        eta_star = "N/A"
+        for sc in self.scenarioset.scenarios:
+            if "w%d" % int(sc.id) == r.escenario_dominante:
+                eta_star = "%.3f" % sc.demand_factor
+                break
+        ids = ", ".join(["w%d" % int(s.id) for s in self.scenarioset.scenarios])
+        txt = (
+            "Validacion MEEP — Algoritmo VI / Ec. 3.31-3.34\n"
+            "  Municipios en G_H            : %d / 168 (subgrafo regional)\n"
+            "  Poblacion total expuesta     : %s habitantes\n"
+            "  [NOMINAL] f^0 (eta=1.0)      : %s personas  ← línea base histórica real\n"
+            "  Escenario dominante s*       : %s (eta_{s*}=%s)\n"
+            "  Escenarios pestaña 1         : %d (%s)\n"
+            "  Sum_h pi_h                   : %.4f (debe = 1.0)\n"
+        ) % (md["n_municipios_subgrafo"],
+             f"{md['poblacion_expuesta_total']:,}",
+             f"{p_recup:,}",
+             md["escenario_dominante"], eta_star,
+             md["n_escenarios"], ids,
+             sum(PI_H.values()))
+        self.lbl_validacion.setText(txt)
+
+    def _export_json(self):
+        if self.resultado is None: return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar paquete MEEP",
+            "MEEP_paquete.json", "JSON Files (*.json)")
+        if not path: return
+        try:
+            r = self.resultado
+            paquete = {
+                "metadata": {
+                    "tesis_seccion": "3.3.6",
+                    "algoritmo": "VI - MEEP",
+                    "n_municipios": r.metadatos["n_municipios_subgrafo"],
+                    "poblacion_expuesta": r.metadatos["poblacion_expuesta_total"],
+                    "escenario_dominante": r.escenario_dominante,
+                    "provincias": r.metadatos["provincias_involucradas"],
+                },
+                "municipios_NA_H": [
+                    {"id": m.municipio_id, "nombre": m.nombre,
+                     "provincia": m.provincia, "poblacion": m.poblacion,
+                     "lat": m.latitud, "lon": m.longitud,
+                     "zona_costera": m.zona_costera}
+                    for m in r.subgrafo.municipios_origen
+                ],
+                "demanda_nominal": [
+                    {"h": h, "municipio": i, "f_h_i_0": r.demanda_nominal[(h, i)]}
+                    for (h, i) in sorted(r.demanda_nominal.keys())
+                ],
+                "demanda_estocastica": [
+                    {"escenario": s, "h": h, "municipio": i,
+                     "f_h_i_s": r.demanda_estocastica[(s, h, i)]}
+                    for (s, h, i) in sorted(r.demanda_estocastica.keys())
+                ],
+                "afectados_por_escenario": {
+                    s: lst for s, lst in r.subgrafo.afectados_por_escenario.items()
+                },
+            }
+            with open(path, "w", encoding="utf-8") as f:
+                _json_meep.dump(paquete, f, ensure_ascii=False, indent=2)
+            QMessageBox.information(self, "Exportacion exitosa",
+                "Paquete MEEP guardado:\n%s" % path)
+        except Exception as e:
+            QMessageBox.warning(self, "Error",
+                "No se pudo exportar:\n%s" % str(e))
+
+    def _export_csv(self):
+        if self.resultado is None: return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar f_{h,i}^s",
+            "demanda_estocastica.csv", "CSV Files (*.csv)")
+        if not path: return
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                w = _csv_meep.writer(f)
+                w.writerow(["escenario", "h", "municipio_id", "f_h_i_s"])
+                for (s, h, i), v in sorted(self.resultado.demanda_estocastica.items()):
+                    w.writerow([s, h, i, v])
+                w.writerow([])
+                w.writerow(["#", "Demanda nominal f_{h,i}^0"])
+                w.writerow(["", "h", "municipio_id", "f_h_i_0"])
+                for (h, i), v in sorted(self.resultado.demanda_nominal.items()):
+                    w.writerow(["", h, i, v])
+            QMessageBox.information(self, "Exportacion exitosa",
+                "CSV guardado:\n%s" % path)
+        except Exception as e:
+            QMessageBox.warning(self, "Error",
+                "No se pudo exportar:\n%s" % str(e))
+
 
 # =============================================================================
 # EXPORTADOR EXCEL
@@ -738,6 +2477,89 @@ class ExcelExporter:
         ws9.column_dimensions["G"].width = 22; ws9.column_dimensions["H"].width = 20
         ws9.column_dimensions["L"].width = 30
 
+        # 10. Convergencia P* Dominante
+        ws10 = wb.create_sheet("Convergencia P dominante")
+        hdr(ws10, ["Horizonte(h)", "P*(omega)", "Escenarios Activos(P>0.01)",
+                   "Entropia H(bits)", "Escenario Dominante", "Categoria Dom."])
+        r = 2
+        for h in sorted(cascade.keys(), reverse=True):
+            ss = cascade[h]
+            ps = sorted([s.probability for s in ss.scenarios], reverse=True)
+            ent = -sum(p*math.log2(p) for p in ps if p > 1e-15)
+            if ss.scenarios:
+                best = max(ss.scenarios, key=lambda x: x.probability)
+                active = sum(1 for p in ps if p > 0.01)
+                vals = [h, round(ps[0], 6), active, round(ent, 4),
+                        "w%d" % best.id, best.category]
+            else:
+                # Region unreachable at this horizon — P=0, no dominant
+                vals = [h, 0.0, 0, 0.0, "—", 0]
+            for c, v in enumerate(vals, 1):
+                ws10.cell(row=r, column=c, value=v).border = brd
+            r += 1
+
+        # 11. Perfil Viento por Horizonte
+        ws11 = wb.create_sheet("Perfil Viento")
+        hdr(ws11, ["Horizonte(h)", "Escenario", "Viento(kt)", "Categoria",
+                   "P(omega)", "Ubicacion Impacto"])
+        r = 2
+        for h in sorted(cascade.keys(), reverse=True):
+            for s in cascade[h].scenarios:
+                vals = [h, "w%d" % s.id, s.max_wind_kt, s.category,
+                        round(s.probability, 6), s.impact_location]
+                for c, v in enumerate(vals, 1):
+                    ws11.cell(row=r, column=c, value=v).border = brd
+                r += 1
+
+        # 12. P(ω|R,τ) — Condicionamiento Regional
+        reg_table = data.get("regional_table")
+        if reg_table:
+            ws12 = wb.create_sheet("P(w|R,tau) Regional")
+            ws12["A1"].value = "CONDICIONAMIENTO REGIONAL P(ω|R,τ)"
+            ws12["A1"].font = XlFont(bold=True, size=12)
+            ws12["A2"].value = "Huracán: %s | Impacto real: %s" % (
+                reg_table.get("hurricane", ""), reg_table.get("impact_region", ""))
+            ws12["A2"].font = XlFont(italic=True)
+
+            # p* dominant table
+            ws12["A4"].value = "P*(ω|R,τ) — Probabilidad dominante"
+            ws12["A4"].font = XlFont(bold=True, size=11)
+            hdr(ws12, ["Región"] + ["%dh" % h for h in reg_table["horizons"]], row=5)
+            for i, reg in enumerate(reg_table["regions"]):
+                ws12.cell(row=6+i, column=1, value=reg).font = XlFont(bold=True)
+                ws12.cell(row=6+i, column=1).border = brd
+                for j, h in enumerate(reg_table["horizons"]):
+                    v = reg_table["p_dominant"][reg][h]
+                    cell = ws12.cell(row=6+i, column=2+j, value=round(v, 6))
+                    cell.border = brd
+                    if v > 0.9:
+                        cell.fill = PatternFill("solid", fgColor="D5F5E3")
+
+            # Entropy table
+            ws12.cell(row=10, column=1, value="H(ω|R,τ) — Entropía (bits)").font = XlFont(bold=True, size=11)
+            hdr(ws12, ["Región"] + ["%dh" % h for h in reg_table["horizons"]], row=11)
+            for i, reg in enumerate(reg_table["regions"]):
+                ws12.cell(row=12+i, column=1, value=reg).font = XlFont(bold=True)
+                ws12.cell(row=12+i, column=1).border = brd
+                for j, h in enumerate(reg_table["horizons"]):
+                    v = reg_table["entropy"][reg][h]
+                    cell = ws12.cell(row=12+i, column=2+j, value=round(v, 4))
+                    cell.border = brd
+
+            # Distances table
+            ws12.cell(row=16, column=1, value="Distancia huracán→región (km)").font = XlFont(bold=True, size=11)
+            hdr(ws12, ["Región"] + ["%dh" % h for h in reg_table["horizons"]], row=17)
+            for i, reg in enumerate(reg_table["regions"]):
+                ws12.cell(row=18+i, column=1, value=reg).font = XlFont(bold=True)
+                ws12.cell(row=18+i, column=1).border = brd
+                for j, h in enumerate(reg_table["horizons"]):
+                    v = reg_table["distances_to_regions"][reg][h]
+                    ws12.cell(row=18+i, column=2+j, value=v).border = brd
+
+            ws12.column_dimensions["A"].width = 18
+            for col_i in range(2, 7):
+                ws12.column_dimensions[get_column_letter(col_i)].width = 12
+
         wb.save(filepath)
 
 # =============================================================================
@@ -747,7 +2569,7 @@ class ExcelExporter:
 class VentanaPrincipal(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Modulo V - Generador de Escenarios de Huracan v2.1")
+        self.setWindowTitle("Modulo V - Generador de Escenarios de Huracan v2.2")
         self.setMinimumSize(1200, 800)
         if not ENGINE_OK:
             QMessageBox.critical(self, "Error",
@@ -758,6 +2580,9 @@ class VentanaPrincipal(QMainWindow):
         self.cascada_actual = None
         self.full_analysis_data = None
         self.worker = None
+        self._auto_syncing = False   # True while Tab 1 triggers background full_analysis
+        self.meep_runner = MEEPRunner()  # MEEP - Seccion 3.3.6
+        self.tab_meep = None             # se asigna en _init_ui
         self._init_ui()
         self._populate_storms()
         self.statusBar().showMessage(
@@ -775,17 +2600,20 @@ class VentanaPrincipal(QMainWindow):
         t = QLabel("  Modulo V: Generador de Escenarios Estocasticos de Huracan")
         t.setStyleSheet("color:white;font-size:16px;font-weight:bold;")
         hl.addWidget(t); hl.addStretch()
-        st = QLabel("Cuba | %d huracanes | GMM/K-Means++ | Bayesian | v2.1" % self.engine.database_size)
+        st = QLabel("Cuba | %d huracanes | GMM/K-Means++ | Bayesian | MEEP | v2.3" % self.engine.database_size)
         st.setStyleSheet("color:#AED6F1;font-size:11px;"); hl.addWidget(st)
         ml.addWidget(hf)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._tab_historico(), " 1. Analisis Historico ")
-        self.tabs.addTab(self._tab_cascada(), " 2. Cascada Temporal ")
-        self.tabs.addTab(self._tab_analysis(), " 3. Analisis y Reportes ")
-        self.tabs.addTab(self._tab_realtime(), " 4. Tiempo Real NHC ")
-        self.tabs.addTab(self._tab_catalogo(), " 5. Catalogo ")
-        self.tabs.addTab(self._tab_database(), " 6. Base de Datos ")
+        # --- Pestana MEEP (Seccion 3.3.6) ---
+        self.tab_meep = PoblacionExpuestaTab(self)
+        self.tabs.addTab(self.tab_meep, " 2. Poblacion Expuesta ")
+        self.tabs.addTab(self._tab_cascada(), " 3. Cascada Temporal ")
+        self.tabs.addTab(self._tab_analysis(), " 4. Analisis y Reportes ")
+        self.tabs.addTab(self._tab_realtime(), " 5. Tiempo Real NHC ")
+        self.tabs.addTab(self._tab_catalogo(), " 6. Catalogo ")
+        self.tabs.addTab(self._tab_database(), " 7. Base de Datos ")
         ml.addWidget(self.tabs, 1)
 
         self.progress = QProgressBar(); self.progress.setVisible(False)
@@ -820,6 +2648,7 @@ class VentanaPrincipal(QMainWindow):
         ll.addWidget(self.combo_region)
         ll.addWidget(QLabel("Horizonte:"))
         self.combo_h = QComboBox(); self.combo_h.addItems(["72h","48h","36h","24h","12h"]); self.combo_h.setCurrentIndex(1)
+        self.combo_h.currentIndexChanged.connect(self._on_horizon_change)
         ll.addWidget(self.combo_h)
         ll.addWidget(QLabel("Metodo:"))
         self.combo_met = QComboBox(); self.combo_met.addItems(["GMM (EM)","K-Means++"])
@@ -873,6 +2702,9 @@ class VentanaPrincipal(QMainWindow):
         self.combo_rc = QComboBox(); self.combo_rc.addItems(["(Auto)","Occidente","Centro","Oriente"]); ctrl.addWidget(self.combo_rc)
         ctrl.addWidget(QLabel("Metodo:"))
         self.combo_mc = QComboBox(); self.combo_mc.addItems(["GMM (EM)","K-Means++"]); ctrl.addWidget(self.combo_mc)
+        ctrl.addWidget(QLabel("Escenarios (0=auto):"))
+        self.spin_nc = QSpinBox(); self.spin_nc.setRange(0, 8); self.spin_nc.setValue(0)
+        self.spin_nc.setMaximumWidth(70); ctrl.addWidget(self.spin_nc)
         self.btn_cas = QPushButton("Generar Cascada (72-12h)"); self.btn_cas.clicked.connect(self._run_cascade)
         ctrl.addWidget(self.btn_cas)
         layout.addLayout(ctrl)
@@ -893,6 +2725,9 @@ class VentanaPrincipal(QMainWindow):
         self.combo_ha = QComboBox(); ctrl.addWidget(self.combo_ha)
         ctrl.addWidget(QLabel("Region:"))
         self.combo_ra = QComboBox(); self.combo_ra.addItems(["(Auto)","Occidente","Centro","Oriente"]); ctrl.addWidget(self.combo_ra)
+        ctrl.addWidget(QLabel("Escenarios (0=auto):"))
+        self.spin_na = QSpinBox(); self.spin_na.setRange(0, 8); self.spin_na.setValue(0)
+        self.spin_na.setMaximumWidth(70); ctrl.addWidget(self.spin_na)
         self.btn_full = QPushButton("Ejecutar Analisis Completo"); self.btn_full.setObjectName("btnDanger")
         self.btn_full.clicked.connect(self._run_full); ctrl.addWidget(self.btn_full)
         self.btn_xlsx = QPushButton("Exportar Excel (.xlsx)"); self.btn_xlsx.setObjectName("btnSuccess")
@@ -908,7 +2743,10 @@ class VentanaPrincipal(QMainWindow):
                  ("ent","Entropia de Shannon"),("silk","Silhouette vs k"),
                  ("bick","BIC vs k"),("cmp","Comparacion de Metodos"),
                  ("heat","Mapa de Calor Categorias"),("dem","Factor de Demanda"),
-                 ("impmap","Mapa de Impacto por Escenario"),("impcas","Evolucion Punto Impacto")]
+                 ("impmap","Mapa de Impacto por Escenario"),("impcas","Evolucion Punto Impacto"),
+                 ("radar","Perfil Multidimensional"),("pdom","Convergencia P* Dominante"),
+                 ("viento","Perfil de Viento"),("andisp","Dispersión Análogos"),
+                 ("regcond","P(ω|R,τ) Condicionamiento Regional")]
         for i, (key, title) in enumerate(names):
             gb = QGroupBox(title); gbl = QVBoxLayout(gb)
             cl = ChartLabel(); cl.setMinimumSize(420, 300); gbl.addWidget(cl)
@@ -1210,12 +3048,20 @@ class VentanaPrincipal(QMainWindow):
         self._start("analyze", p)
 
     def _run_cascade(self):
-        self._start("cascade", {"hurricane_name": self._sname(self.combo_hc),
-                                 "region": self._reg(self.combo_rc), "method": self._met(self.combo_mc)})
+        p = {"hurricane_name": self._sname(self.combo_hc),
+             "region": self._reg(self.combo_rc), "method": self._met(self.combo_mc)}
+        n = self.spin_nc.value()
+        if n > 0: p["n_scenarios"] = n
+        self._start("cascade", p)
 
     def _run_full(self):
-        self._start("full_analysis", {"hurricane_name": self._sname(self.combo_ha),
-                                       "region": self._reg(self.combo_ra)})
+        p = {"hurricane_name": self._sname(self.combo_ha),
+             "region": self._reg(self.combo_ra),
+             "horizon": self._hor(),                  # Tab 1 selected horizon
+             "method": self._met(self.combo_met)}     # Tab 1 selected method
+        n = self.spin_na.value()
+        if n > 0: p["n_scenarios"] = n
+        self._start("full_analysis", p)
 
     def _run_rt(self):
         self._start("realtime", {})
@@ -1241,14 +3087,63 @@ class VentanaPrincipal(QMainWindow):
         if isinstance(result, ScenarioSet):
             self.resultado_actual = result; self._show_sc(result); self._show_coords(result)
             self.btn_exp.setEnabled(True)
+            # --- Ejecutar MEEP automaticamente (Seccion 3.3.6) ---
+            if self.meep_runner.disponible and self.tab_meep is not None:
+                res_meep = self.meep_runner.ejecutar(result)
+                self.tab_meep.actualizar(res_meep, result)
+            self._sync_tabs_from_hist()          # sync + auto-run full_analysis
         elif isinstance(result, dict) and result.get("type") == "full_analysis":
             self.full_analysis_data = result; self.cascada_actual = result["cascade"]
-            self._show_cascade(result["cascade"]); self._show_charts(result)
+            self._show_cascade(result["cascade"])
+            self._show_charts(result, switch_tab=not self._auto_syncing)
+            self._auto_syncing = False
             self.btn_xlsx.setEnabled(True); self.btn_jfull.setEnabled(True)
         elif isinstance(result, dict) and all(isinstance(v, ScenarioSet) for v in result.values()):
             self.cascada_actual = result; self._show_cascade(result)
         elif isinstance(result, list):
             self._show_rt(result)
+
+    def _sync_tabs_from_hist(self):
+        """Propagate Tab 1 selections to Tabs 2 and 3, then auto-run full_analysis
+        so that when the user navigates to those tabs the results are already there."""
+        idx   = self.combo_huracan.currentIndex()
+        reg_i = self.combo_region.currentIndex()
+        met_i = self.combo_met.currentIndex()
+        n_val = self.spin_n.value()
+        # Tab 2
+        self.combo_hc.setCurrentIndex(idx)
+        self.combo_rc.setCurrentIndex(reg_i)
+        self.combo_mc.setCurrentIndex(met_i)
+        self.spin_nc.setValue(n_val)
+        # Tab 3
+        self.combo_ha.setCurrentIndex(idx)
+        self.combo_ra.setCurrentIndex(reg_i)
+        self.spin_na.setValue(n_val)
+        # Auto-run full analysis in background (populates Tabs 2 and 3)
+        # switch_tab is suppressed so the user stays on Tab 1
+        self._auto_syncing = True
+        self._run_full()
+
+    def _on_horizon_change(self, idx):
+        """Dynamically update the horizon-specific charts in Tab 3 when the
+        user changes the horizon selector in Tab 1, without re-running anything.
+        Requires full_analysis_data (populated by the background auto-run)."""
+        if not self.full_analysis_data:
+            return
+        cascade = self.full_analysis_data["cascade"]
+        h_sel = self._hor()
+        ss_h = cascade.get(h_sel, cascade.get(48, list(cascade.values())[0]))
+        coast = CUBA_COASTLINE_POINTS if ENGINE_OK else None
+        horizon_figs = {
+            "prob":   Charts.prob_dist(ss_h),
+            "impmap": Charts.impact_map(ss_h, coast),
+            "radar":  Charts.radar_escenarios(ss_h),
+        }
+        for key, fig in horizon_figs.items():
+            if key in self.chart_slots:
+                self.chart_slots[key].set_figure(fig)
+        self.statusBar().showMessage(
+            "Horizonte → %dh: gráficas prob/impacto/radar actualizadas." % h_sel)
 
     # --- DISPLAY ---
     def _show_sc(self, ss):
@@ -1278,11 +3173,22 @@ class VentanaPrincipal(QMainWindow):
             self.tbl_sc.setItem(i, 10, QTableWidgetItem("%dh" % s.horizon_hours))
         ent = -sum(s.probability*math.log2(s.probability) for s in ss.scenarios if s.probability > 0)
         bic_txt = "BIC: %.1f | " % ss.bic if ss.bic else ""
-        self.lbl_met.setText(
-            "%s (%d) | %s | %dh | %s | Analogos: %d | Sil: %.3f | %sH=%.3f bits | SumP=%.6f" % (
-                ss.hurricane_name, ss.hurricane_year, ss.target_region.value,
-                ss.horizon_hours, ss.clustering_method, ss.n_analogs_used,
-                ss.silhouette_score, bic_txt, ent, ss.probability_sum))
+
+        # Special message when the requested region is physically unreachable
+        # at horizon τ (scenarios list is empty, ΣP = 0).
+        if not ss.scenarios:
+            self.lbl_met.setText(
+                "%s (%d) | %s | %dh | %s | P(impacto | R, τ) ≈ 0  —  "
+                "Región fuera del cono de pronóstico a τ=%dh "
+                "(huracán fuera del alcance físico)." % (
+                    ss.hurricane_name, ss.hurricane_year, ss.target_region.value,
+                    ss.horizon_hours, ss.clustering_method, ss.horizon_hours))
+        else:
+            self.lbl_met.setText(
+                "%s (%d) | %s | %dh | %s | Analogos: %d | Sil: %.3f | %sH=%.3f bits | SumP=%.6f" % (
+                    ss.hurricane_name, ss.hurricane_year, ss.target_region.value,
+                    ss.horizon_hours, ss.clustering_method, ss.n_analogs_used,
+                    ss.silhouette_score, bic_txt, ent, ss.probability_sum))
 
     def _show_coords(self, ss):
         target = None
@@ -1336,23 +3242,37 @@ class VentanaPrincipal(QMainWindow):
             self.tbl_cas.setItem(i, 5, QTableWidgetItem("%.3f" % s.demand_factor))
             self.tbl_cas.setItem(i, 6, QTableWidgetItem("%.3f" % ent))
 
-    def _show_charts(self, data):
+    def _show_charts(self, data, switch_tab=True):
         cascade = data["cascade"]; compare = data["compare"]
         k_sil = data["k_silhouettes"]; k_bic = data["k_bics"]
-        ss48 = cascade.get(48, list(cascade.values())[0])
+        analog_details = data.get("analog_details", [])
+        target = data.get("target")
+        reg_table = data.get("regional_table")
+        # ref_horizon: stored by WorkerThread from Tab 1's selection
+        ref_horizon = data.get("ref_horizon", 48)
+        # Use the horizon currently selected in Tab 1 for horizon-specific charts
+        h_sel = self._hor() if hasattr(self, 'combo_h') else ref_horizon
+        ss_h = cascade.get(h_sel, cascade.get(48, list(cascade.values())[0]))
         coast = None
         if ENGINE_OK:
             coast = CUBA_COASTLINE_POINTS
-        figs = {"prob": Charts.prob_dist(ss48), "bayes": Charts.bayesian(cascade),
+        figs = {"prob": Charts.prob_dist(ss_h), "bayes": Charts.bayesian(cascade),
                 "ent": Charts.entropy(cascade), "silk": Charts.sil_k(k_sil),
-                "bick": Charts.bic_k(k_bic), "cmp": Charts.method_cmp(compare),
+                "bick": Charts.bic_k(k_bic),
+                "cmp": Charts.method_cmp(compare, horizon=ref_horizon),  # ← actual horizon
                 "heat": Charts.cat_heat(cascade), "dem": Charts.demand(cascade),
-                "impmap": Charts.impact_map(ss48, coast),
-                "impcas": Charts.impact_cascade(cascade, coast)}
+                "impmap": Charts.impact_map(ss_h, coast),
+                "impcas": Charts.impact_cascade(cascade, coast),
+                "radar": Charts.radar_escenarios(ss_h),
+                "pdom": Charts.convergencia_pdom(cascade),
+                "viento": Charts.perfil_viento(cascade),
+                "andisp": Charts.analogos_mapa(analog_details, target, coast),
+                "regcond": Charts.regional_conditioning(reg_table)}
         for key, fig in figs.items():
             if key in self.chart_slots: self.chart_slots[key].set_figure(fig)
-        self.tabs.setCurrentIndex(2)
-        self.statusBar().showMessage("Analisis completo: 10 graficos. Listo para exportar.")
+        if switch_tab:
+            self.tabs.setCurrentIndex(2)
+        self.statusBar().showMessage("Analisis completo: 15 graficos + P(ω|R,τ). Listo para exportar.")
 
     def _show_rt(self, storms):
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")

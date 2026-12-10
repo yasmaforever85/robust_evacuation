@@ -180,6 +180,22 @@ def crear_red_simple_compatible_pii():
 # CLASE PRINCIPAL: Modelo Estocástico PI^S
 # ═══════════════════════════════════════════════════════════════════════════
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 🆕 v-2026-10 (Asere): CAPACIDADES DE FLUJO NO RESTRICTIVAS
+# ───────────────────────────────────────────────────────────────────────────
+# Las capacidades de flujo α (salida), β (tránsito) y γ (entrada) no son datos
+# físicos de las instancias: la interfaz las rellena con la demanda NOMINAL P.
+# Con ese valor, el plan de primera etapa nunca puede evacuar más que la
+# demanda nominal y el déficit de los escenarios agravados queda impuesto por
+# un tope artificial, no por la incertidumbre. Con esta bandera, α, β y γ se
+# elevan a la demanda del escenario de mayor demanda, D_max = max_s Σ h·f^s,
+# de modo que la única capacidad física activa es la de los refugios (π),
+# que es la que define los regímenes A/B/C. Un valor mayor que D_max suministrado
+# explícitamente se respeta.
+# ═══════════════════════════════════════════════════════════════════════════
+CAP_FLUJO_NO_RESTRICTIVA = True
+
 class ModeloEstocasticoPI:
     """
     Modelo estocástico de evacuación de dos etapas.
@@ -252,7 +268,7 @@ class ModeloEstocasticoPI:
     # =========================================================================
     
     def generar_escenarios_demanda(self, fi_nominal, tipo='uniforme', num_scenarios=3, 
-                                   variacion=0.2, seed=42):
+                                   variacion=0.2, seed=42, escenarios_custom=None):
         """
         Genera escenarios de demanda basados en fi nominal.
         
@@ -262,6 +278,8 @@ class ModeloEstocasticoPI:
             num_scenarios: int - Número de escenarios
             variacion: float - Variación porcentual (ej: 0.2 = ±20%)
             seed: int - Semilla aleatoria
+            escenarios_custom: list - Escenarios personalizados desde interfaz gráfica
+                                     [{'nombre': str, 'probabilidad': float, 'factor_demanda': float}, ...]
             
         Returns:
             list: Escenarios generados
@@ -277,7 +295,47 @@ class ModeloEstocasticoPI:
         
         escenarios = []
         
-        if tipo == 'uniforme':
+        # ═══════════════════════════════════════════════════════════════════
+        # ✅ CORRECCIÓN QUIRÚRGICA: PRIORIDAD A ESCENARIOS PERSONALIZADOS
+        # ═══════════════════════════════════════════════════════════════════
+        if escenarios_custom:
+            print("\n" + "="*80)
+            print("🎯 USANDO ESCENARIOS PERSONALIZADOS DEL GRID DE LA INTERFAZ")
+            print("="*80)
+            
+            # Normalizar probabilidades
+            suma_probs = sum(esc['probabilidad'] for esc in escenarios_custom)
+            print(f"   Suma de probabilidades (raw): {suma_probs:.6f}")
+            
+            if abs(suma_probs - 1.0) > 0.01:
+                print(f"   ⚠️ Normalizando probabilidades a suma = 1.0")
+            
+            for s, esc_custom in enumerate(escenarios_custom):
+                # Aplicar factor de demanda personalizado
+                factor = esc_custom['factor_demanda']
+                fi_s = {k: max(0, int(v * factor)) for k, v in fi_nominal.items()}
+                
+                # Normalizar probabilidad
+                prob_normalizada = esc_custom['probabilidad'] / suma_probs
+                
+                escenarios.append({
+                    'id': s,
+                    'prob': prob_normalizada,
+                    'fi': fi_s,
+                    'desc': f"{esc_custom['nombre']} (factor={factor:.3f}, prob={prob_normalizada:.3f})",
+                    'demand_factor': float(factor),   # γ^s del ensemble (Tabla 5.2)
+                    'tipo': 'personalizado'
+                })
+                
+                print(f"   ✅ {esc_custom['nombre']}: prob={prob_normalizada:.3f}, factor={factor:.3f}")
+            
+            print(f"\n   ✅ {len(escenarios)} escenarios personalizados creados")
+            print("="*80 + "\n")
+        
+        # ═══════════════════════════════════════════════════════════════════
+        # GENERACIÓN AUTOMÁTICA (si NO hay escenarios personalizados)
+        # ═══════════════════════════════════════════════════════════════════
+        elif tipo == 'uniforme':
             # Probabilidades iguales
             prob = 1.0 / num_scenarios
             
@@ -572,6 +630,28 @@ class ModeloEstocasticoPI:
         Returns:
             dict: Solución estocástica
         """
+        # ═══════════════════════════════════════════════════════════════════
+        # PARCHE Q1: Sanitizar cobertura (acepta 0–1 o 0–100)
+        # ═══════════════════════════════════════════════════════════════════
+        def _sanitizar_cob(cob, nombre):
+            if cob is None:
+                return None
+            if cob < 0:
+                raise ValueError(f"❌ {nombre} negativa: {cob}")
+            if cob > 1.0:
+                if cob > 100.0:
+                    raise ValueError(f"❌ {nombre}={cob} fuera de rango [0,1] o [0,100]")
+                cob_norm = cob / 100.0
+                print(f"   ⚠️ {nombre}={cob} interpretada como % → normalizada a {cob_norm:.4f}")
+                return cob_norm
+            return cob
+
+        cobertura_minima = _sanitizar_cob(cobertura_minima, "Cobertura mínima")
+        cobertura_minima_obligatoria = _sanitizar_cob(
+            cobertura_minima_obligatoria, "Cobertura obligatoria"
+        )
+        # ═══════════════════════════════════════════════════════════════════
+
         if not self.scenarios:
             raise ValueError("❌ Debes generar escenarios primero con generar_escenarios_demanda()")
         
@@ -638,6 +718,9 @@ class ModeloEstocasticoPI:
         self.solver = pywraplp.Solver.CreateSolver("SCIP")
         if not self.solver:
             raise Exception("SCIP solver no disponible")
+        # v-2026-10b: brecha relativa 0 (óptimo certificado; evita E[Z] distintos
+        # entre corridas por la tolerancia por defecto de SCIP)
+        self.solver.SetSolverSpecificParametersAsString("limits/gap = 0")
         
         # =====================================================================
         # VARIABLES DE PRIMERA ETAPA (HERE-AND-NOW)
@@ -772,6 +855,32 @@ class ModeloEstocasticoPI:
             if verbose:
                 print(f"   Capacidad total refugios (Σπ): {capacidad_total_refugios}")
             
+            # ═══════════════════════════════════════════════════════════════
+            # PARCHE Q2: Reporte estructural (cantidades_por_escenario es DICT
+            # {s: {(id,h,ns): cant}} indexado por entero)
+            # ═══════════════════════════════════════════════════════════════
+            demandas_por_esc = []
+            for s in range(len(self.scenarios)):
+                cant_s = (cantidades_por_escenario.get(s, {}) 
+                          if isinstance(cantidades_por_escenario, dict) 
+                          else cantidades_por_escenario[s])
+                d_s = sum(h * q for (id_fam, h, ns), q in cant_s.items())
+                demandas_por_esc.append(d_s)
+            demanda_pesimista_global = max(demandas_por_esc) if demandas_por_esc else 0
+            cob_max_teorica_global = (
+                min(1.0, capacidad_total_refugios / demanda_pesimista_global)
+                if demanda_pesimista_global > 0 else 1.0
+            )
+            self.reporte_estructural = {
+                'capacidad_total_refugios_pi': capacidad_total_refugios,
+                'demanda_pesimista': demanda_pesimista_global,
+                'cobertura_max_teorica': cob_max_teorica_global,
+                'cobertura_solicitada': cobertura_minima,
+                'deficit_capacidad_personas': max(0, demanda_pesimista_global - capacidad_total_refugios),
+                'por_escenario': []
+            }
+            # ═══════════════════════════════════════════════════════════════
+            
             ajustado = False
             for s, escenario in enumerate(self.scenarios):
                 cant_s = cantidades_por_escenario[s]
@@ -806,6 +915,20 @@ class ModeloEstocasticoPI:
                     deficit_total_s <= deficit_permitido
                 )
                 count_cob += 1
+
+                # ── PARCHE Q2: detalle por escenario ──
+                rho_max_s = (
+                    min(1.0, capacidad_total_refugios / demanda_personas_s)
+                    if demanda_personas_s > 0 else 1.0
+                )
+                self.reporte_estructural['por_escenario'].append({
+                    'escenario': escenario.get('desc', f'Escenario {s+1}'),
+                    'probabilidad': escenario.get('prob', 0),
+                    'demanda_personas': demanda_personas_s,
+                    'cobertura_max_teorica': rho_max_s,
+                    'deficit_capacidad': max(0, demanda_personas_s - capacidad_total_refugios),
+                    'recortada': deficit_fisico > deficit_politica
+                })
             
             if verbose:
                 print(f"   [Cobertura] Restricción por escenario: {count_cob}")
@@ -977,7 +1100,8 @@ class ModeloEstocasticoPI:
                 'Y': Y_sol,
                 'delta_plus': delta_plus_sol,
                 'delta_minus': delta_minus_sol,
-                'xi': {}  # Sin ξ — compatibilidad
+                'xi': {},  # Sin ξ — compatibilidad
+                'reporte_estructural': getattr(self, 'reporte_estructural', None)
             }
             
             # Mostrar resumen
@@ -1058,6 +1182,26 @@ class ModeloEstocasticoPI:
         RF_nodes = list(R_set | F_set)
         AR_nodes = list(A_set | R_set)
         todos_nodos = list(A_set | R_set | F_set)
+        
+        # 🆕 v-2026-10: α, β, γ no restrictivas (ver CAP_FLUJO_NO_RESTRICTIVA)
+        if CAP_FLUJO_NO_RESTRICTIVA:
+            try:
+                D_max = max(sum(h * q for (h, ns), q in esc['fi'].items())
+                            for esc in self.scenarios)
+            except Exception:
+                D_max = self.P
+            capacidades = dict(capacidades)
+            elevadas = 0
+            for tipo, nodos_tipo in (('alpha', A_set), ('beta', R_set), ('gamma', F_set)):
+                for nodo in nodos_tipo:
+                    actual = capacidades.get((tipo, nodo), 0)
+                    if actual < D_max:
+                        capacidades[(tipo, nodo)] = D_max
+                        elevadas += 1
+            self.capacidades = capacidades
+            if verbose:
+                print(f"   [CAP] α, β, γ no restrictivas: elevadas a D_max = {D_max} "
+                      f"personas en {elevadas} nodo(s); π de refugios sin cambio")
         
         # =====================================================================
         # R1: ELIMINADA - CORRECCIÓN TWO-STAGE
@@ -4262,6 +4406,7 @@ class ModeloEstocasticoPI:
         self.solver = pywraplp.Solver.CreateSolver("SCIP")
         if not self.solver:
             raise RuntimeError("❌ No se pudo crear el solver SCIP")
+        self.solver.SetSolverSpecificParametersAsString("limits/gap = 0")  # v-2026-10b
         
         # =====================================================================
         # VARIABLES DE DECISIÓN
